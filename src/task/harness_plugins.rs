@@ -24,6 +24,7 @@ const OPENCODE_PKG_JSON: &str = include_str!("../../plugins/opencode/package.jso
 
 const OPENCLAW_INDEX_JS: &str = include_str!("../../plugins/openclaw/dist/index.js");
 const OPENCLAW_PKG_JSON: &str = include_str!("../../plugins/openclaw/package.json");
+const OPENCLAW_MANIFEST_JSON: &str = include_str!("../../plugins/openclaw/openclaw.plugin.json");
 
 const CLAUDE_INDEX_JS: &str = include_str!("../../plugins/claude/dist/index.js");
 const CLAUDE_PKG_JSON: &str = include_str!("../../plugins/claude/package.json");
@@ -2149,7 +2150,7 @@ pub struct ResolvedNamespace {
     pub namespace: String,
     pub source: NamespaceSource,
     /// `(harness, namespace)` in the fixed order (Claude, opencode, codex,
-    /// hermes, openclaw, github-cli).
+    /// hermes, github-cli).
     pub configs: Vec<(String, String)>,
 }
 
@@ -2157,10 +2158,10 @@ const CLAUDE_SETTINGS: &str = ".claude/settings.local.json";
 
 /// Each harness config in the fixed order used when several name different
 /// namespaces: Claude (handled apart, see [`harness_config_namespace`]), then
-/// opencode, codex, hermes, openclaw, github-cli, antigravity, cursor, kiro,
-/// pi, muse. Each entry is the harness, the config file relative to the
+/// opencode, codex, hermes, github-cli, antigravity, cursor, kiro, pi, muse.
+/// OpenClaw has none: its plugin lives in the user's OpenClaw folder. Each entry is the harness, the config file relative to the
 /// project root, and the JSON pointer of the namespace inside it.
-const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 10] = [
+const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 9] = [
     (
         "opencode",
         ".opencode/neurostrata-plugin.json",
@@ -2170,11 +2171,6 @@ const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 10] = [
     (
         "hermes",
         ".hermes/plugins/neurostrata/neurostrata.json",
-        "/namespace",
-    ),
-    (
-        "openclaw",
-        ".openclaw/plugins/neurostrata.json",
         "/namespace",
     ),
     (
@@ -2915,10 +2911,7 @@ pub fn detect_harnesses(
         push_unique("opencode");
     }
     if project_root.join(".openclaw").exists()
-        || home
-            .as_ref()
-            .map(|h| h.join(".openclaw").exists())
-            .unwrap_or(false)
+        || openclaw_state_dir().map(|d| d.exists()).unwrap_or(false)
     {
         push_unique("openclaw");
     }
@@ -3758,6 +3751,21 @@ fn node_version_ok() -> Result<String, String> {
         return Err(format!("Node.js {ver} too old (need >= 22.13)"));
     }
     Ok(ver.to_string())
+}
+
+/// OpenClaw's state folder: `$OPENCLAW_STATE_DIR`, else `~/.openclaw`.
+fn openclaw_state_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("OPENCLAW_STATE_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    // Tests opt in through OPENCLAW_STATE_DIR so they never write the real home.
+    if cfg!(test) {
+        return None;
+    }
+    home_dir().map(|h| h.join(".openclaw"))
 }
 
 fn hermes_home_dir() -> Option<PathBuf> {
@@ -4940,21 +4948,30 @@ fn wire_harness_config(
             None
         }
         "openclaw" => {
-            if is_active || project_root.join(".openclaw").exists() {
-                if namespace.is_none() && !wire_without_namespace {
+            // OpenClaw loads plugins from its global extensions root, never
+            // from the project; the plugin finds the project itself. Only the
+            // plugin files are written: OpenClaw's own settings stay as they are.
+            let state_dir = openclaw_state_dir()?;
+            if !(is_active || project_root.join(".openclaw").exists() || state_dir.exists()) {
+                return None;
+            }
+            let ext_dir = state_dir.join("extensions/neurostrata");
+            if let Err(e) = std::fs::create_dir_all(&ext_dir) {
+                warnings.push(format!("OpenClaw plugin {}: {e}", ext_dir.display()));
+                return None;
+            }
+            let files = [
+                ("openclaw.plugin.json", OPENCLAW_MANIFEST_JSON),
+                ("package.json", OPENCLAW_PKG_JSON),
+                ("index.js", OPENCLAW_INDEX_JS),
+            ];
+            for (name, content) in files {
+                let path = ext_dir.join(name);
+                if !write_plugin_file(&state_dir, &path, content, "OpenClaw plugin", warnings) {
                     return None;
                 }
-                let cfg_path = project_root.join(".openclaw/plugins/neurostrata.json");
-                let doc = with_namespace(
-                    json!({
-                        "id": "neurostrata-openclaw",
-                        "entry": abs_dist
-                    }),
-                    namespace.as_deref(),
-                );
-                return write_json_if_changed(&cfg_path, &doc);
             }
-            None
+            return Some(ext_dir.join("index.js").to_string_lossy().to_string());
         }
         "github-cli" => {
             let cfg_path =
@@ -5424,6 +5441,7 @@ mod tests {
     /// harness with no config gets a namespace-neutral registration.
     #[test]
     fn boot_install_keeps_each_harness_namespace() {
+        let _env = no_namespace_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = dunce::canonicalize(tmp.path())
             .unwrap()
@@ -5440,16 +5458,23 @@ mod tests {
             r#"{"id": "neurostrata-hermes-nous", "namespace": "beta", "entry": "stale"}"#,
         );
         std::fs::create_dir_all(dir.join(".openclaw")).unwrap();
+        let oc_state = tmp.path().join("openclaw-state");
+        std::env::set_var("OPENCLAW_STATE_DIR", &oc_state);
         boot_install_plugins(&dir);
+        std::env::remove_var("OPENCLAW_STATE_DIR");
         assert_eq!(namespace_in(&codex), "alpha");
         assert_eq!(namespace_in(&hermes), "beta");
         // A refresh must actually rewrite plugin paths, not just preserve
         // the pre-seeded namespace (PR #375 review).
         assert_ne!(field_in(&codex, "entry"), json!("stale"));
         assert_ne!(field_in(&hermes, "entry"), json!("stale"));
-        let openclaw = dir.join(".openclaw/plugins/neurostrata.json");
-        assert!(openclaw.exists(), "detected OpenClaw harness left unwired");
-        assert_eq!(namespace_in(&openclaw), Value::Null);
+        // OpenClaw's plugin goes to the user's OpenClaw folder, not the project.
+        let ext = oc_state.join("extensions/neurostrata");
+        for name in ["openclaw.plugin.json", "package.json", "index.js"] {
+            assert!(ext.join(name).exists(), "OpenClaw plugin {name} missing");
+        }
+        assert!(!dir.join(".openclaw/plugins/neurostrata.json").exists());
+        assert!(!oc_state.join("openclaw.json").exists());
         assert!(dir
             .join(".NeuroStrata/plugins/openclaw/dist/index.js")
             .exists());
@@ -5517,7 +5542,7 @@ mod tests {
     }
 
     /// Configs that disagree resolve in the fixed order (Claude, opencode,
-    /// codex, hermes, openclaw, github-cli), and every one is listed.
+    /// codex, hermes, github-cli), and every one is listed.
     #[test]
     fn disagreeing_harness_configs_use_fixed_order_and_are_listed() {
         let _env = no_namespace_env();
@@ -6457,7 +6482,10 @@ mod tests {
             ("claude", ".claude/settings.local.json"),
             ("hermes", ".hermes/plugins/neurostrata/neurostrata.json"),
             ("codex", ".codex/plugins/neurostrata.json"),
-            ("openclaw", ".openclaw/plugins/neurostrata.json"),
+            (
+                "openclaw",
+                "openclaw-state/extensions/neurostrata/openclaw.plugin.json",
+            ),
             (
                 "github-cli",
                 ".NeuroStrata/plugins/github-cli/copilot-extension.json",
@@ -6474,12 +6502,14 @@ mod tests {
         for (harness, cfg_rel) in cases {
             let tmp = tempfile::tempdir().expect("tempdir");
             std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile"));
+            std::env::set_var("OPENCLAW_STATE_DIR", tmp.path().join("openclaw-state"));
             let report = auto_install_detected_plugins(
                 tmp.path(),
                 ConfigNamespace::Set("TestProj"),
                 Some(harness),
             );
             std::env::remove_var("HERMES_HOME");
+            std::env::remove_var("OPENCLAW_STATE_DIR");
             assert!(
                 report["ok"].as_bool().unwrap_or(true),
                 "{harness} install report"
