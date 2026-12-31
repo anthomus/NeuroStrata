@@ -110,14 +110,6 @@ When `subagent`/`Task`/`spawn_agent` operations are performed, the plugin auto-i
 - Namespace and active task ID
 - Mandatory Graph-First Lookup Rule (before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_search_memory` (`include_related: true`), or `neurostrata_sparql_query` to inspect governing rules and AST call/import edges)
 
-## CLI Commands
-
-| Command        | Description                          |
-| -------------- | ------------------------------------ |
-| `codex init`   | Initialize plugin in current project |
-| `codex status` | Show plugin adapter status           |
-| `codex reset`  | Reset plugin state (test hook)       |
-
 ## Development
 
 ```bash
