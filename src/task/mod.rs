@@ -26499,6 +26499,53 @@ mod tests {
         assert_eq!(mock.list_calls(), 1, "follow-ups read the taken ids once");
     }
 
+    /// `task_complete` itself takes both narrowed reads: its Lock 2 listing
+    /// goes through `list_excluding_types`, and a whole-namespace listing for
+    /// follow-up ids happens only when the call has follow-ups.
+    #[tokio::test]
+    async fn task_complete_takes_the_narrowed_reads() {
+        use crate::guard::testkit::MockStore;
+
+        async fn plain_lists_of_one_completion(follow_ups: Value) -> (usize, usize) {
+            let mock = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            store.init("MyProj").await.unwrap();
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let (lists_before, narrowed_before) =
+                (mock.list_calls(), mock.excluding_types_calls().len());
+            handle_task_complete(
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "reason": "shipped",
+                        "memory": { "content": "the lesson of this work" },
+                        "follow_up_tasks": follow_ups }),
+                emb(),
+                store.clone(),
+                None,
+                quiet_bus(),
+            )
+            .await
+            .expect("the completion commits");
+            let narrowed = mock.excluding_types_calls().len() - narrowed_before;
+            let all = mock.list_calls() - lists_before;
+            (all - narrowed, narrowed)
+        }
+
+        let (plain_without, narrowed_without) = plain_lists_of_one_completion(json!([])).await;
+        let (plain_with, narrowed_with) =
+            plain_lists_of_one_completion(json!([{ "title": "the next step" }])).await;
+        assert!(
+            narrowed_without >= 1,
+            "Lock 2 must read the narrowed listing"
+        );
+        assert_eq!(narrowed_with, narrowed_without);
+        assert_eq!(
+            plain_with,
+            plain_without + 1,
+            "only a completion with follow-ups lists the namespace for their ids"
+        );
+    }
+
     /// The push gate asks the store for the narrowed listing, never the whole
     /// namespace, and never skips the rows its checks or replies read by type.
     #[tokio::test]
@@ -26510,6 +26557,11 @@ mod tests {
         gate::run_scoped(&store, "MyProj", None).await.unwrap();
         let calls = mock.excluding_types_calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            mock.list_calls(),
+            1,
+            "no whole-namespace listing besides it"
+        );
         let skipped = &calls[0];
         for bulk in ["code_ast", "doc_section", "guard_event"] {
             assert!(skipped.iter().any(|t| t == bulk), "{skipped:?}");
