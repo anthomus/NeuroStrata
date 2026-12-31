@@ -383,14 +383,16 @@ const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
 /// tool names, finds none in a map and starts the agent with no tools. With
 /// no `tools` key it inherits the session's tools that Claude Code gives a
 /// subagent, Bash, Read and the NeuroStrata MCP tools included, so the key
-/// and its indented lines are left out of the front matter. The shared file
-/// is kept LF by `.gitattributes`.
+/// and its indented lines are left out of the front matter. The copy is
+/// written with LF line ends; an older Windows clone may still hold the
+/// shared file as CRLF.
 fn claude_task_agent_md(shared: &str) -> String {
+    let shared = shared.replace("\r\n", "\n");
     let Some(rest) = shared.strip_prefix("---\n") else {
-        return shared.to_string();
+        return shared;
     };
     let Some(end) = rest.find("\n---\n") else {
-        return shared.to_string();
+        return shared;
     };
     let (front, body) = rest.split_at(end);
     let mut kept: Vec<&str> = Vec::new();
@@ -6049,6 +6051,15 @@ mod tests {
         let rest = md.strip_prefix("---\n").expect("front matter opens");
         let end = rest.find("\n---\n").expect("front matter closes");
         serde_yaml::from_str(&rest[..end]).expect("front matter is YAML")
+    }
+
+    #[test]
+    fn claude_task_agent_drops_the_tools_map_from_a_crlf_file() {
+        let crlf = "---\r\nname: a\r\ntools:\r\n  bash: true\r\n  read: true\r\ndescription: d\r\n---\r\n\r\nBody\n";
+        assert_eq!(
+            claude_task_agent_md(crlf),
+            "---\nname: a\ndescription: d\n---\n\nBody\n"
+        );
     }
 
     #[test]
