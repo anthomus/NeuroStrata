@@ -275,7 +275,8 @@ const TITLES = {
   pi: 'Pi',
   hermes: 'Hermes',
   antigravity: 'Antigravity CLI',
-  muse: 'Muse Code'
+  muse: 'Muse Code',
+  openclaw: 'OpenClaw'
 }
 const digest = (v) =>
   createHash('sha256')

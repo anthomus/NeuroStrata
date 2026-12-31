@@ -507,3 +507,65 @@ export const muse = {
     need(code === 0, `it exited ${code}: ${lastLines(c.tail)}`)
   }
 }
+
+/** OpenClaw runs one turn per `openclaw agent` call; its plugins add text
+ *  before each model call. Only its first session runs here: `rules` shows
+ *  whether NeuroStrata's installed plugin is loaded at all. */
+export const openclaw = {
+  name: 'openclaw',
+  title: 'OpenClaw',
+  pkg: 'openclaw@2026.7.1',
+  noHandoff: true,
+  look: (p, file) => ({ tool: 'read', args: { path: file } }),
+  touch(p) {
+    return this.look(p, p.linked)
+  },
+  setup(p, url) {
+    // Only the model and the workspace: the plugin is what NeuroStrata's
+    // installer put in the project.
+    writeJson(home('.openclaw/openclaw.json'), {
+      agents: {
+        defaults: {
+          workspace: p.dir,
+          skipBootstrap: true,
+          model: { primary: 'smoke/smoke-model' }
+        }
+      },
+      models: {
+        providers: {
+          smoke: {
+            baseUrl: `${url}/v1`,
+            apiKey: 'smoke',
+            api: 'openai-completions',
+            models: [
+              {
+                id: 'smoke-model',
+                name: 'Smoke',
+                reasoning: false,
+                input: ['text'],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 8192
+              }
+            ]
+          }
+        }
+      }
+    })
+  },
+  async drive(p, model, session) {
+    session.id = session.resume?.id ?? `smoke-${randomUUID()}`
+    model.note('prompt', 'requested')
+    const c = child(
+      prefix('openclaw', 'node_modules/.bin/openclaw'),
+      [
+        ...['agent', '--local', '--session-id', session.id],
+        ...['--message', 'Please start.', '--json']
+      ],
+      { home: state.HOME, cwd: p.dir, log: 'openclaw.log' }
+    )
+    session.process = c
+    const code = await within(c.done, 2 * MINUTE, 'it did not finish its turn')
+    need(code === 0, `it exited ${code}: ${lastLines(c.tail)}`)
+  }
+}

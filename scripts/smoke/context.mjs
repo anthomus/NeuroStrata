@@ -19,14 +19,14 @@ const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PAT
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
            [--ask-codex-trust] [--skip-trust-prompts]
   --skip takes claude, codex, opencode, copilot, pi, hermes, antigravity,
-         muse, handoff, upgrade
+         muse, openclaw, handoff, upgrade
   --skip-trust-prompts lets Pi, Antigravity and Muse Code run with their own
          options that skip a trust or permission prompt; only in a container`
 export const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
 const SKIPS = [
   ...['claude', 'codex', 'opencode', 'copilot'],
-  ...['pi', 'hermes', 'antigravity', 'muse', 'handoff', 'upgrade']
+  ...['pi', 'hermes', 'antigravity', 'muse', 'openclaw', 'handoff', 'upgrade']
 ]
 // Checks that claim a task, compact or read handoff notes.
 const HANDOFF_CHECKS = [
@@ -378,7 +378,13 @@ export const began = Date.now()
 /** The minutes the checks before `upgrade` may take: 30 for the four older
  *  agents, and about four times what each other one took. Hermes's installer
  *  alone may take 13. */
-const MORE_MINUTES = { pi: 10, hermes: 25, antigravity: 10, muse: 10 }
+const MORE_MINUTES = {
+  pi: 10,
+  hermes: 25,
+  antigravity: 10,
+  muse: 10,
+  openclaw: 5
+}
 const mainMinutes = Object.entries(MORE_MINUTES).reduce(
   (sum, [name, minutes]) => sum + (options.skip.has(name) ? 0 : minutes),
   30

@@ -41,7 +41,13 @@ import {
   opencodeCode
 } from './smoke/agents.mjs'
 import { agentChecks, once } from './smoke/checks.mjs'
-import { antigravity, hermes, muse, pi } from './smoke/more-agents.mjs'
+import {
+  antigravity,
+  hermes,
+  muse,
+  openclaw,
+  pi
+} from './smoke/more-agents.mjs'
 import {
   besideClaudeSession,
   compactedSession,
@@ -88,7 +94,8 @@ import {
 const MORE = [pi, hermes, antigravity, muse]
 state.agents = [
   ...[claude, codex, opencode, opencodeCode, copilot],
-  ...MORE
+  ...MORE,
+  openclaw
 ].filter(
   (a) => !options.skip.has(a.name) && !options.skip.has(a.sameInstallAs?.name)
 )
@@ -240,7 +247,7 @@ const HANDOFF_SCENARIOS = [
 const OLDER = [claude, codex, opencode, opencodeCode, copilot]
 const ALL = [...OLDER, ...MORE]
 const planned = [
-  ['first', ALL],
+  ['first', [...ALL, openclaw]],
   ['next', ALL],
   ['live', ALL],
   ['down', ALL],
@@ -577,6 +584,9 @@ await agentChecks(
     ['auto-session', ['kept']]
   ]
 )
+
+// OpenClaw runs only its first session: whether its plugin loads at all.
+if (state.agents.includes(openclaw)) await startsAndEnds(openclaw)
 
 // The other four agents come last, so that they take no time from the checks
 // above, and so does the wait for their installers.
