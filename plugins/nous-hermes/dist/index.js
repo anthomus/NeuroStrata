@@ -11019,6 +11019,73 @@ export function readActiveTaskId(projectRoot, sessionId) {
         return null;
     }
 }
+/**
+ * The memories of the file a finished tool call touched, as one block, for a
+ * host whose hook after the call reaches the model: OpenCode's execute.after,
+ * and the per-event runners of hosts whose hook before the call shows the
+ * model nothing. One read or edit path per call (`filePath`, else the tool
+ * input's `path`, `filePath` or `file_path`). The memories count as delivered
+ * only once the reply that carries the block is written: at once in a
+ * long-lived host, after the write in a runner that defers confirmations,
+ * and given back when a Golden Rule takes the block's room.
+ */
+export async function fileTouchRecallAfter(input) {
+    const toolName = canonicalToolName(input.toolName);
+    if (!isFileTouchTool(toolName))
+        return '';
+    const args = asRecord(input.toolInput);
+    const filePath = input.filePath ??
+        asString(args.path) ??
+        asString(args.filePath) ??
+        asString(args.file_path);
+    if (!filePath)
+        return '';
+    const { sessionId } = input;
+    const fp = absoluteToolPath(filePath, input.cwd);
+    const agentId = input.agentId ?? (sessionId ? callerSession(sessionId).agentId : undefined);
+    // The daemon scopes a subagent's context by (top-level session, agent): a
+    // parent lifecycle reset must clear its child's ledger, and two subagents
+    // of one session must not suppress each other's files (F0388/F0390).
+    const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${currentSessionEpoch(sessionId)}:${fp}`;
+    const seen = sessionSeenFiles(sessionId);
+    const pairSession = sessionId ? callerSession(sessionId).sessionId : undefined;
+    // A before-handler record for one of this path's memories, still fresh and
+    // from this session and epoch, means the lookup for this call already
+    // happened: consume it once (F0372).
+    if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession)) ||
+        seen.has(dedupKey))
+        return '';
+    let recalls;
+    try {
+        recalls = await prefetchMemoriesForFiles(config.namespace, [fp], {
+            recordLedgerDir: config.projectRoot,
+            // Held until the reply that carries it is written.
+            pending: true,
+            sessionId: pairSession,
+            ...(agentId ? { agentId } : {})
+        });
+    }
+    catch {
+        // A failed lookup leaves the path unmarked, so a retry asks again.
+        return '';
+    }
+    // Only mark the path as seen once the lookup has actually run.
+    seen.add(dedupKey);
+    const [recall] = recalls;
+    if (!recall || recall.snippets.length === 0) {
+        if (recall)
+            await confirmPrefetchDelivery(config.namespace, recalls);
+        return '';
+    }
+    let block = `[NeuroStrata File Context — ${recall.label ?? fp}]\n${recall.snippets.join('\n')}`;
+    if (input.scope)
+        block = await dehydrateWorkingSetRecall(input.scope, block);
+    await confirmAfterWrite({}, () => confirmPrefetchDelivery(config.namespace, recalls), {
+        text: block,
+        giveBack: () => restorePrefetchDelivery(config.namespace, recalls)
+    });
+    return block;
+}
 const executeAfterHandler = async (output, secondArg) => {
     // The host may pass (input, output) or a single `output`/`event` argument
     // whose `.output` holds the real output. Resolve metadata and target object.
@@ -11065,7 +11132,6 @@ const executeAfterHandler = async (output, secondArg) => {
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(sessionId, effectiveProjectRoot(config));
-    const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
     // J-22: empty content[] and all-empty text parts are not successful text
@@ -11147,63 +11213,22 @@ const executeAfterHandler = async (output, secondArg) => {
         }
     }
     // 3. JIT file-touch recall (deduplicated per sessionId:agentId:epoch:absolutePath).
-    if (toolName !== '' && isFileTouchTool(toolName)) {
+    if (toolName !== '') {
         const filePath = event?.args?.path ??
             event?.args?.filePath ??
             event?.input?.path ??
             event?.toolInput?.path;
-        if (filePath) {
-            const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx));
-            const resolved = {};
-            const agentId = asString(event?.agent_id) ??
-                asString(event?.agentId) ??
-                (sessionId ? callerSession(sessionId).agentId : undefined);
-            // The daemon scopes a subagent's context by (top-level session,
-            // agent): a parent lifecycle reset must clear its child's ledger, and
-            // two subagents of one session must not suppress each other's files
-            // (F0388/F0390).
-            const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`;
-            const seen = sessionSeenFiles(sessionId);
-            // A before-handler record for one of this path's memories, still
-            // fresh and from this session and epoch, means the lookup for this
-            // call already happened: consume it once (F0372).
-            const pairSession = sessionId
-                ? callerSession(sessionId).sessionId
-                : undefined;
-            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession))) {
-                // The before-handler already looked this file up for the call.
-            }
-            else if (!seen.has(dedupKey)) {
-                let snippets = [];
-                try {
-                    const prefetchSessionId = sessionId
-                        ? callerSession(sessionId).sessionId
-                        : sessionId;
-                    snippets = await prefetchMemoriesForFile(config.namespace, fp, {
-                        recordLedgerDir: config.projectRoot,
-                        resolved,
-                        // A daemon reply lost in transit is not counted. The confirm
-                        // comes before event.result is written below.
-                        pending: true,
-                        sessionId: prefetchSessionId,
-                        ...(agentId ? { agentId } : {})
-                    });
-                    // Only mark the path as seen once the prefetch has actually run;
-                    // a failed/empty prefetch leaves the path unmarked so a retry
-                    // re-queries the governing memories.
-                    seen.add(dedupKey);
-                }
-                catch {
-                    snippets = [];
-                }
-                if (snippets.length > 0) {
-                    let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`;
-                    if (scope)
-                        block = await dehydrateWorkingSetRecall(scope, block);
-                    suffixParts.push(block);
-                }
-            }
-        }
+        const block = await fileTouchRecallAfter({
+            toolName,
+            filePath: filePath ? String(filePath) : undefined,
+            cwd: agentDirFromCtx(pluginCtx),
+            sessionId,
+            agentId: asString(event?.agent_id) ??
+                asString(event?.agentId),
+            scope
+        });
+        if (block)
+            suffixParts.push(block);
     }
     const legacyPrefix = pendingBlock ? `${pendingBlock}\n\n` : '';
     const newSuffix = suffixParts.slice(pendingBlock ? 1 : 0).join('\n\n');
@@ -12836,7 +12861,10 @@ export async function runBridge(input) {
                 tool_input: toolInput,
                 session_id: sessionId,
                 agent_id: agentId,
-                cwd: projectRoot
+                cwd: projectRoot,
+                // Hermes shows the model nothing from this hook: the file's memories
+                // come with the tool's result (transform_tool_result) instead.
+                recall_dropped: true
             });
             const hookOut = hermesAsRecord(reply.hookSpecificOutput);
             const context = hermesAsString(hookOut.additionalContext);
@@ -12913,9 +12941,37 @@ export async function runBridge(input) {
     // after_tool: update working set and deliver newly surfaced rules/nudges.
     if (input.op === 'after_tool') {
         const scope = hermesWorkingSetScope(projectRoot, sessionId);
-        if (scope &&
-            (input.hook === 'post_tool_call' ||
-                input.hook === 'transform_tool_result')) {
+        // After post_tool_call, which has updated the working set: the result
+        // goes back with the file's memories added after it, under their own
+        // heading. A result that is not text, or is an error, stays as it was.
+        if (scope && input.hook === 'transform_tool_result') {
+            const tr = hermesTextResult(payload.tool_response);
+            const event = hermesAsRecord(payload.event);
+            const failed = payload.is_error === true ||
+                (event.status !== undefined && event.status !== 'success') ||
+                Boolean(event.error_type);
+            const recall = tr.outputIsText && !failed
+                ? await fileTouchRecallAfter({
+                    toolName: hermesToolNameOf(payload),
+                    toolInput: hermesAsRecord(payload.tool_input ?? payload.toolInput ?? payload.input),
+                    cwd: projectRoot,
+                    sessionId,
+                    agentId,
+                    scope
+                })
+                : '';
+            return {
+                ok: true,
+                result: {
+                    decision: 'allow',
+                    ...(recall
+                        ? { resultText: `${payload.tool_response}\n\n${recall}` }
+                        : {}),
+                    details: { hook: input.hook }
+                }
+            };
+        }
+        if (scope && input.hook === 'post_tool_call') {
             const rawToolName = hermesToolNameOf(payload);
             const toolInput = hermesAsRecord(payload.tool_input ?? payload.toolInput ?? payload.input);
             const tr = hermesTextResult(payload.tool_response);

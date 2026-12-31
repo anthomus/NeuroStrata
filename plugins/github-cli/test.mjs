@@ -12,6 +12,7 @@ import {
 } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
   assertLeanPreToolUse,
+  fileFactAnswer,
   runHookAgainstRecordingDaemon
 } from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
@@ -1017,6 +1018,49 @@ test('a PreToolUse through the runner, in the Copilot CLI spelling, skips the ta
     env: { NEUROSTRATA_HOOK_EVENT: 'preToolUse' }
   })
   assertLeanPreToolUse(assert, run, 'ses-github-lean')
+})
+
+test("postToolUse brings the read file's memories first, settled once the reply is out", async () => {
+  const fact = 'The linked file needs the word copilotfact.'
+  const touch = (status) =>
+    runHookAgainstRecordingDaemon({
+      runner: GITHUB_RUNNER,
+      event: (root) => ({
+        sessionId: 'ses-github-file',
+        toolCallId: `tool-${status}`,
+        cwd: root,
+        toolName: 'view',
+        toolArgs: { path: 'src/linked.rs' },
+        toolResult: { resultType: status, textResultForLlm: 'fn linked() {}' }
+      }),
+      env: { NEUROSTRATA_HOOK_EVENT: 'postToolUse' },
+      answer: fileFactAnswer(fact)
+    })
+  const run = await touch('success')
+  assert.equal(run.status, 0, run.stderr)
+  const context = JSON.parse(run.stdout).additionalContext
+  assert.ok(context.startsWith('[NeuroStrata File Context'), context)
+  assert.ok(context.includes(fact), context)
+  const lookedUp = (calls) =>
+    calls.filter(
+      (c) => c.args?.trigger === 'file_touch' && c.args.files?.length > 0
+    )
+  const lookups = lookedUp(run.calls)
+  assert.equal(lookups.length, 1)
+  assert.ok(lookups[0].args.files[0].endsWith('src/linked.rs'))
+  // Held, then settled by the call after the reply was written.
+  const request = lookups[0].args.request_id
+  assert.ok(request, JSON.stringify(lookups[0].args))
+  assert.equal(lookups[0].args.pending, true)
+  const settled = run.calls.filter((c) =>
+    (c.args?.settled ?? []).includes(request)
+  )
+  assert.equal(settled.length, 1, JSON.stringify(run.calls))
+  // A failed call shows the model nothing of the file, and looks nothing up.
+  const failed = await touch('failure')
+  assert.equal(failed.status, 0, failed.stderr)
+  assert.ok(!failed.stdout.includes(fact), failed.stdout)
+  assert.equal(lookedUp(failed.calls).length, 0)
 })
 
 test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {

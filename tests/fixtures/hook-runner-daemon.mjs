@@ -21,6 +21,27 @@ const toolText = (name) => {
   return {}
 }
 
+/** A file-touch answer naming one fact for every file asked about. */
+export function fileFactAnswer(fact) {
+  return (name, args) =>
+    name === 'neurostrata_context_plan' && args.trigger === 'file_touch'
+      ? {
+          files: (args.files ?? []).map((path) => ({
+            path,
+            memories: [
+              {
+                id: 'mem-file-fact',
+                delivery_key: 'mem-file-fact@1',
+                valid_from: '2026-01-02T00:00:00Z',
+                memory_type: 'fact',
+                content: fact
+              }
+            ]
+          }))
+        }
+      : undefined
+}
+
 /** The session report a request body carries, as the plugin posts it: a
  *  JSON-RPC `tools/call` of `neurostrata_session_report` with the report
  *  under `arguments.report`. Null for any other request. */
@@ -54,8 +75,15 @@ export function sessionReportReply(id, reply) {
  * the runner's exit status, stdout and stderr, and every daemon call as
  * `{ method, name, args }` (a lifecycle report is a `tools/call` named
  * `neurostrata_session_report`, recorded with its nested report as `args`).
+ * `answer(name, args)`, when it returns an object, is the daemon's reply to
+ * that tool call in place of the default one.
  */
-export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
+export async function runHookAgainstRecordingDaemon({
+  runner,
+  event,
+  env,
+  answer
+}) {
   const calls = []
   const server = http.createServer((req, res) => {
     let text = ''
@@ -93,7 +121,12 @@ export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
         body.method === 'tools/list'
           ? { tools: [] }
           : {
-              content: [{ type: 'text', text: JSON.stringify(toolText(name)) }]
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(answer?.(name, args) ?? toolText(name))
+                }
+              ]
             }
       res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }))
     })

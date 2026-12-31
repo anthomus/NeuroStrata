@@ -50,7 +50,7 @@ No mutating `write`/`edit`/`create`/`bash`/`shell`/`gh_exec` operations allowed 
 
 ## File-Touch Recall (§4.5)
 
-When `read`/`view`/`write`/`edit`/`create`/`str_replace_editor` touches a file, governing memories are prefetched from the NeuroStrata core. Fail-soft: prefetch never blocks, `read` is never guard-validated.
+When `read`/`view`/`write`/`edit`/`create`/`str_replace_editor` touches a file, governing memories are prefetched from the NeuroStrata core. Copilot CLI shows the model nothing from `preToolUse`, so they come in the `postToolUse` reply of a successful call, first in its `additionalContext`, and count as delivered once that reply is written. Fail-soft: prefetch never blocks, `read` is never guard-validated.
 
 ## Subagent Prompt Auto-Injection
 

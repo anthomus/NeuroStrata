@@ -375,6 +375,73 @@ test('a file that a tool read is in the working set of the next prompt, once', (
     assert.deepEqual(shown, [true, false])
   }))
 
+test("a read file's memories come after its text result, under their own heading", () =>
+  withHooks(async ({ state, hook, sessionFile }) => {
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({
+        namespace: 'hook-rules',
+        session_id: 'ses-hermes',
+        task_id: 'task-1',
+        status: 'in_progress'
+      })
+    )
+    const fact = 'The linked file needs the word hermesfact.'
+    const lookups = []
+    const answer = state.answer
+    state.answer = (args) => {
+      if (args.trigger !== 'file_touch' || !(args.files?.length > 0))
+        return answer(args)
+      lookups.push(args)
+      return {
+        files: args.files.map((path) => ({
+          path,
+          memories: [
+            {
+              id: 'mem-hermes-fact',
+              delivery_key: 'mem-hermes-fact@1',
+              memory_type: 'fact',
+              content: fact
+            }
+          ]
+        }))
+      }
+    }
+    await hook('on_session_start')
+    await hook('first pre_llm_call')
+    const tool = {
+      tool_name: 'read_file',
+      tool_input: { path: 'src/linked.rs' }
+    }
+    const result = JSON.stringify({ content: 'fn linked() {}' })
+    // Hermes shows the model nothing from pre_tool_call: nothing looked up.
+    await hook('pre_tool_call', { payload: tool })
+    await hook('post_tool_call', {
+      payload: { ...tool, tool_response: result }
+    })
+    assert.equal(lookups.length, 0)
+    // An error result stays as it was, and costs no lookup.
+    const failed = await hook('transform_tool_result', {
+      payload: { ...tool, tool_response: result, event: { status: 'error' } }
+    })
+    assert.equal(failed.result.resultText, undefined)
+    assert.equal(lookups.length, 0)
+    const out = await hook('transform_tool_result', {
+      payload: { ...tool, tool_response: result, event: { status: 'success' } }
+    })
+    assert.ok(
+      out.result.resultText.startsWith(
+        `${result}\n\n[NeuroStrata File Context`
+      ),
+      out.result.resultText
+    )
+    assert.ok(out.result.resultText.includes(fact))
+    assert.equal(lookups.length, 1)
+    assert.equal(lookups[0].pending, true)
+    // Settled once the bridge's reply was written.
+    assert.ok(state.log.includes('settled'), state.log.join(' '))
+  }))
+
 test('without saved rules a start waits for a daemon that is starting', () =>
   withHooks(async ({ daemon, hook }) => {
     await daemon.stop()
