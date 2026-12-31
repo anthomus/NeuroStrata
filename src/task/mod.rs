@@ -2149,9 +2149,9 @@ enum WalkEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkReport {
     end: WalkEnd,
-    /// Some id on the way named no row, or a row whose metadata could not
-    /// be read, or whose parent or successor link is not a string (so its
-    /// parents are unknown).
+    /// Some id on the way named no row, a row that is not a task, a row whose
+    /// metadata could not be read, or a row whose parent or successor link is
+    /// not a string (so the task tree above it is unknown).
     saw_missing: bool,
 }
 
@@ -2188,34 +2188,35 @@ async fn walk_ancestors(
                 saw_missing,
             });
         }
-        let row =
-            match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
-                Ok(Some((effective, _, row))) => {
-                    if effective != current && seen.insert(effective.clone()) {
-                        if budget.is_some_and(|limit| seen.len() > limit) {
-                            return Ok(WalkReport {
-                                end: WalkEnd::OverBudget,
-                                saw_missing,
-                            });
-                        }
-                        if let ControlFlow::Break(()) = visit(&effective) {
-                            return Ok(WalkReport {
-                                end: WalkEnd::Stopped,
-                                saw_missing,
-                            });
-                        }
+        let row = match crate::server::lookup_effective_row(store.as_ref(), namespace, &current)
+            .await
+        {
+            Ok(Some((effective, _, row))) => {
+                if effective != current && seen.insert(effective.clone()) {
+                    if budget.is_some_and(|limit| seen.len() > limit) {
+                        return Ok(WalkReport {
+                            end: WalkEnd::OverBudget,
+                            saw_missing,
+                        });
                     }
-                    if crate::rebac::is_damaged_metadata(&row.metadata) {
-                        saw_missing = true;
+                    if let ControlFlow::Break(()) = visit(&effective) {
+                        return Ok(WalkReport {
+                            end: WalkEnd::Stopped,
+                            saw_missing,
+                        });
                     }
-                    row
                 }
-                Ok(None) => {
+                if crate::rebac::is_damaged_metadata(&row.metadata) || row.memory_type != "task" {
                     saw_missing = true;
-                    continue;
                 }
-                Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
-            };
+                row
+            }
+            Ok(None) => {
+                saw_missing = true;
+                continue;
+            }
+            Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
+        };
         let retired = gate::is_retired(&row.metadata, now);
         let successor = if retired {
             normalized_successor(&row.metadata)
@@ -2262,8 +2263,9 @@ const SIMILAR_CHECK_ANCESTOR_BUDGET: usize = 64;
 
 /// The new task's effective parent and every ancestor above it, for the
 /// duplicate check to leave out. Any doubt ends the check instead of leaving a
-/// partial list: a store error, a missing row, the depth bound or more than
-/// `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
+/// partial list: a store error, a missing row, a row that is not a task, a
+/// row whose metadata or parent or successor link cannot be read, the depth
+/// bound or more than `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
 pub(crate) async fn ancestor_ids_for_check(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -23156,17 +23158,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_and_malformed_parent_entries_are_read_once() {
+    async fn repeated_and_blank_parent_entries_are_read_once() {
         let store = store_with_namespace("MyProj").await;
         let root = create_task(&store, "MyProj", "root", 2).await;
         let hub = create_task(&store, "MyProj", "hub", 2).await;
         let mut entries: Vec<Value> = vec![json!(root.clone()); 1000];
-        entries.extend([json!(7), json!(null), json!(""), json!({"id": "x"})]);
+        entries.extend([json!(""), json!("  ")]);
         set_meta(&store, &hub, "contained_by", Value::Array(entries)).await;
         let ids = ancestor_ids_for_check(&store, "MyProj", &hub)
             .await
             .unwrap();
         assert_eq!(ids, vec![hub.clone(), root.clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_parent_entry_that_is_not_an_id_ends_the_check() {
+        let store = store_with_namespace("MyProj").await;
+        let root = create_task(&store, "MyProj", "root", 2).await;
+        let hub = create_task(&store, "MyProj", "hub", 2).await;
+        for bad in [json!(7), json!(null), json!({"id": "x"})] {
+            let entries = vec![json!(root.clone()), bad.clone()];
+            set_meta(&store, &hub, "contained_by", Value::Array(entries)).await;
+            assert!(
+                ancestor_ids_for_check(&store, "MyProj", &hub)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ancestor_that_is_not_a_task_ends_the_check() {
+        let store = store_with_namespace("MyProj").await;
+        let hub = create_task(&store, "MyProj", "hub", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &hub).await.unwrap().unwrap();
+        payload.memory_type = "rule".to_string();
+        let rule_id = "myproj-rule-1";
+        store
+            .upsert("MyProj", rule_id, vector, payload)
+            .await
+            .unwrap();
+        set_meta(&store, &hub, "contained_by", json!(rule_id)).await;
+        assert!(ancestor_ids_for_check(&store, "MyProj", &hub)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
