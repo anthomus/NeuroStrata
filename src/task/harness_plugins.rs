@@ -1483,8 +1483,9 @@ enum CodexRegistration {
     Missing,
     /// The entry, and its `command` when it has one.
     Registered(Option<String>),
-    /// `enabled = false`: turned off on purpose.
-    Disabled,
+    /// `enabled = false`: turned off on purpose, with its `command` when it
+    /// has one, which a trusted project may turn back on.
+    Disabled(Option<String>),
     /// A server table with no `command` or `url`, which in a project config
     /// may add settings to the user's entry.
     Partial,
@@ -1569,7 +1570,7 @@ fn codex_registration(path: &Path) -> CodexRegistration {
         return CodexRegistration::Partial;
     }
     if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
-        return CodexRegistration::Disabled;
+        return CodexRegistration::Disabled(set("command"));
     }
     CodexRegistration::Registered(set("command"))
 }
@@ -1615,7 +1616,18 @@ fn command_problem(command: &str) -> Option<String> {
                 Some("does not exist".to_string())
             }
         }
-        Err(e) => Some(format!("cannot be read: {e}")),
+        Err(e) => Some(format!("cannot be looked up: {e}")),
+    }
+}
+
+/// The program path to print. On Linux, once the running program's file
+/// was replaced (an upgrade while the daemon runs), its path reads
+/// `<path> (deleted)`; the new file at `<path>` is the one to register.
+fn program_path_text(exe: &Path) -> String {
+    let text = exe.to_string_lossy().into_owned();
+    match text.strip_suffix(" (deleted)") {
+        Some(path) if !exe.exists() => path.to_string(),
+        _ => text,
     }
 }
 
@@ -1623,7 +1635,8 @@ fn push_codex_warning(warnings: &mut Vec<String>, what: String) {
     warnings.push(format!("{CODEX_MCP_WARNING} {what}"));
 }
 
-/// Check that Codex can start the NeuroStrata MCP server (gq37). Codex
+/// Check that the NeuroStrata MCP server is registered with Codex (gq37);
+/// only an absolute `command` is looked up, never a bare name or a `url`. Codex
 /// reads `[mcp_servers.<name>]` from the user's config and, in a trusted
 /// project, from `.codex/config.toml`, which it lays over the user's. Like
 /// the MCP setup for the other harnesses, registering the server is left to
@@ -1638,7 +1651,7 @@ fn check_codex_mcp_server(
     user_config: Option<&Path>,
     warnings: &mut Vec<String>,
 ) {
-    let exe_text = exe.to_string_lossy();
+    let exe_text = program_path_text(exe);
     let before = warnings.len();
     let mut registered = false;
     let project = project_root.join(".codex/config.toml");
@@ -1648,7 +1661,7 @@ fn check_codex_mcp_server(
         .chain(std::iter::once((project, true)));
     for (path, is_project) in files {
         match codex_registration(&path) {
-            CodexRegistration::Registered(command) => {
+            CodexRegistration::Registered(command) | CodexRegistration::Disabled(command) => {
                 // The command itself is never quoted: it may carry a token.
                 match command.as_deref().and_then(command_problem) {
                     Some(problem) => push_codex_warning(
@@ -1661,7 +1674,6 @@ fn check_codex_mcp_server(
                     None => registered = true,
                 }
             }
-            CodexRegistration::Disabled => registered = true,
             // A project entry may only add settings to the user's.
             CodexRegistration::Partial if is_project && registered => {}
             CodexRegistration::Partial => push_codex_warning(
@@ -8125,12 +8137,31 @@ export async function lifecycleHookStep(name, event) {
             warnings.iter().any(|w| w.contains("no command or url")),
             "{warnings:?}"
         );
+        // A trusted project can turn a disabled entry back on: its command
+        // is checked too.
+        let gone = tmp.path().join("gone/neurostrata-mcp");
+        std::fs::write(&user, format!("{}enabled = false\n", codex_entry(&gone))).unwrap();
+        let warnings = codex_check(tmp.path(), &exe, Some(&user));
+        assert!(
+            warnings.iter().any(|w| w.contains("does not exist")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn codex_mcp_server_prints_the_new_file_after_an_upgrade() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe = tmp.path().join("neurostrata-mcp");
+        std::fs::write(&exe, b"").unwrap();
+        let replaced = PathBuf::from(format!("{} (deleted)", exe.display()));
+        assert_eq!(program_path_text(&replaced), exe.display().to_string());
+        assert_eq!(program_path_text(&exe), exe.display().to_string());
     }
 
     /// A command that cannot be looked up is not called missing.
     #[cfg(unix)]
     #[test]
-    fn codex_mcp_server_says_when_a_command_cannot_be_read() {
+    fn codex_mcp_server_says_when_a_command_cannot_be_looked_up() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let locked = tmp.path().join("locked");
@@ -8148,7 +8179,7 @@ export async function lifecycleHookStep(name, event) {
         let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
-            warnings.iter().any(|w| w.contains("cannot be read")),
+            warnings.iter().any(|w| w.contains("cannot be looked up")),
             "{warnings:?}"
         );
     }

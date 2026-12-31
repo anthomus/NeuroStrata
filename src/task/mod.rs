@@ -18775,8 +18775,8 @@ mod tests {
         std::fs::write(harness_dist.join("index.js"), "stale harness bundle").unwrap();
         std::fs::write(core_dist.join("index.js"), "stale core bundle").unwrap();
 
-        // The Codex MCP server check fires wherever Codex is detected (a
-        // `~/.codex` folder is enough); it is no hook.
+        // The Codex MCP server check runs whenever the Codex plugin is wired
+        // (a `~/.codex` folder is enough to detect Codex); it is no hook.
         let hygiene = hook_hygiene(root);
         assert!(
             hygiene
