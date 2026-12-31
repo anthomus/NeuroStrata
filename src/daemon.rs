@@ -6978,13 +6978,16 @@ mod tests {
         let project = rig.root.join("project");
         std::fs::create_dir_all(&project).unwrap();
         let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
-        crate::registry::cache_project_root(
-            &rig.store,
-            Some(&emb),
-            "ns",
-            &project.to_string_lossy(),
-        )
-        .await;
+        assert!(
+            crate::registry::cache_project_root(
+                &rig.store,
+                Some(&emb),
+                "ns",
+                &project.to_string_lossy(),
+            )
+            .await,
+            "the registry names the project folder"
+        );
         let report = serde_json::json!({"report": {
             "namespace": "ns", "session_id": "ses-a",
             "folder": project.to_string_lossy(), "kind": "compact", "reason": "manual"
@@ -6998,11 +7001,10 @@ mod tests {
         );
         std::fs::create_dir_all(project.join(".NeuroStrata")).unwrap();
         let accepted = rig.call(crate::server::SESSION_REPORT_TOOL, report).await;
-        assert_eq!(
-            ReportRig::json_text(&accepted)["ok"],
-            serde_json::json!(true),
-            "{accepted}"
-        );
+        let accepted = ReportRig::json_text(&accepted);
+        assert_eq!(accepted["ok"], serde_json::json!(true), "{accepted}");
+        assert!(accepted["skipped"].is_null(), "{accepted}");
+        assert!(accepted["error"].is_null(), "{accepted}");
     }
 
     /// A compaction over POST /mcp stores the handoff, keeps the claim and
