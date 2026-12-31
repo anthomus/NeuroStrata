@@ -2115,6 +2115,23 @@ fn normalized_successor(metadata: &Value) -> Option<&str> {
         .filter(|next| !next.is_empty())
 }
 
+/// Whether the link a walk follows from this row holds something other than
+/// ids: a retired row's `superseded_by`, or a live row's `contained_by` (one
+/// id or a list of ids). Null or absent is no link; a blank string names none.
+fn links_unreadable(metadata: &Value, retired: bool) -> bool {
+    if retired {
+        return !matches!(
+            metadata.get("superseded_by"),
+            None | Some(Value::Null) | Some(Value::String(_))
+        );
+    }
+    match metadata.get("contained_by") {
+        None | Some(Value::Null) | Some(Value::String(_)) => false,
+        Some(Value::Array(ids)) => ids.iter().any(|id| !id.is_string()),
+        Some(_) => true,
+    }
+}
+
 /// How a walk of the task tree ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalkEnd {
@@ -2133,7 +2150,8 @@ enum WalkEnd {
 struct WalkReport {
     end: WalkEnd,
     /// Some id on the way named no row, or a row whose metadata could not
-    /// be read (so its parents are unknown).
+    /// be read, or whose parent or successor link is not a string (so its
+    /// parents are unknown).
     saw_missing: bool,
 }
 
@@ -2204,6 +2222,9 @@ async fn walk_ancestors(
         } else {
             None
         };
+        if links_unreadable(&row.metadata, retired) {
+            saw_missing = true;
+        }
         let parents: Box<dyn Iterator<Item = &str>> = if retired {
             Box::new(successor.into_iter())
         } else {

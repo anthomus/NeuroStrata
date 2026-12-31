@@ -669,6 +669,46 @@ async fn a_create_under_a_broken_parent_chain_is_created_with_the_fixed_message(
 }
 
 #[tokio::test]
+async fn a_parent_link_that_is_not_an_id_gives_the_fixed_message() {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let parent = create(&store, json!({"namespace": "MyProj", "title": "beta work"})).await;
+    let parent_id = parent["id"].as_str().unwrap();
+    let (vector, original) = store.get("MyProj", parent_id).await.unwrap().unwrap();
+    for (key, value) in [
+        ("contained_by", json!([7])),
+        ("contained_by", json!([null])),
+        ("contained_by", json!(7)),
+        ("superseded_by", json!(7)),
+    ] {
+        let mut payload = original.clone();
+        payload.metadata[key] = value.clone();
+        store
+            .upsert("MyProj", parent_id, vector.clone(), payload)
+            .await
+            .unwrap();
+        let outcome = similar_tasks::check_similar_tasks(
+            &store,
+            measured().as_ref(),
+            "MyProj",
+            &[1.0, 0.0, 0.0, 0.0],
+            Some(parent_id),
+            "agent",
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            CheckOutcome::Failed(similar_tasks::PARENT_CHAIN_UNREADABLE),
+            "{key}: {value}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_zero_or_non_finite_title_vector_gives_the_fixed_message() {
     let store = store_with_namespace("MyProj").await;
     create(
