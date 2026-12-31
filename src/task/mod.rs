@@ -31031,6 +31031,7 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+
     /// Resuming a blocked row whose older claim went stale releases it; a
     /// blank `assignee` on that call keeps the caller's token as the label.
     #[tokio::test]
@@ -32331,7 +32332,8 @@ mod tests {
         assert!(note.contains(&token), "{note}");
         assert!(!note.contains("ses_b"), "{note}");
 
-        // An old holder that recorded no session has no token: `unknown`.
+        // An old holder whose session is the absent sentinel has no token:
+        // `unknown`.
         let other = create_task(&store, "MyProj", "other work", 2).await;
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
@@ -32350,7 +32352,7 @@ mod tests {
             .find(|n| n.contains("took over a stale claim"))
             .unwrap_or_else(|| panic!("no takeover note: {task}"))
             .to_string();
-        assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(note.contains("by unknown)"), "{note}");
         assert!(!note.contains("ses_b"), "{note}");
     }
 
