@@ -1495,18 +1495,29 @@ fn codex_registration(path: &Path) -> CodexRegistration {
             path.display()
         ));
     };
-    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
-        return CodexRegistration::Disabled;
+    // A key that is set must hold text: an empty or non-text value replaces
+    // the user's entry with one that cannot start.
+    for key in ["command", "url"] {
+        if let Some(value) = entry.get(key) {
+            if value.as_str().is_none_or(|v| v.trim().is_empty()) {
+                return CodexRegistration::Broken(format!(
+                    "{}: mcp_servers.neurostrata.{key} is empty or not text",
+                    path.display()
+                ));
+            }
+        }
     }
     let set = |key: &str| {
         entry
             .get(key)
             .and_then(toml::Value::as_str)
-            .filter(|v| !v.trim().is_empty())
             .map(str::to_string)
     };
     if set("command").is_none() && set("url").is_none() {
         return CodexRegistration::Partial;
+    }
+    if entry.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+        return CodexRegistration::Disabled;
     }
     CodexRegistration::Registered(set("command"))
 }
@@ -1531,6 +1542,29 @@ fn codex_user_config_in(
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".codex")))
         .map(|dir| dir.join("config.toml"))
+}
+
+/// What is wrong with an absolute `command`, if anything. A bare name is
+/// looked up on `PATH` by Codex and is not checked here. On Windows a path
+/// with no extension starts `<path>.exe`.
+fn command_problem(command: &str) -> Option<String> {
+    let path = Path::new(command);
+    if !path.is_absolute() {
+        return None;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => None,
+        Ok(_) => Some("is not a file".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let exe = path.with_extension("exe");
+            if cfg!(windows) && path.extension().is_none() && exe.is_file() {
+                None
+            } else {
+                Some("does not exist".to_string())
+            }
+        }
+        Err(e) => Some(format!("cannot be read: {e}")),
+    }
 }
 
 fn push_codex_warning(warnings: &mut Vec<String>, what: String) {
@@ -1563,14 +1597,12 @@ fn check_codex_mcp_server(
     for (path, is_project) in files {
         match codex_registration(&path) {
             CodexRegistration::Registered(command) => {
-                match command
-                    .as_deref()
-                    .filter(|c| Path::new(c).is_absolute() && !Path::new(c).is_file())
-                {
-                    Some(c) => push_codex_warning(
+                // The command itself is never quoted: it may carry a token.
+                match command.as_deref().and_then(command_problem) {
+                    Some(problem) => push_codex_warning(
                         warnings,
                         format!(
-                            "{} runs {c}, which does not exist or is not a file; set its command to {exe_text}",
+                            "{}: its [mcp_servers.neurostrata] command {problem}; set it to {exe_text}",
                             path.display()
                         ),
                     ),
@@ -6729,7 +6761,7 @@ export async function lifecycleHookStep(name, event) {
             ("mcp_servers = \"x\"\n", "is not a table"),
             (
                 "[mcp_servers.neurostrata]\ncommand = \"  \"\n",
-                "no command or url",
+                "empty or not text",
             ),
             (
                 "[mcp_servers.neurostrata]\ncommand = \"/no/such/neurostrata-mcp\"\n",
@@ -6828,6 +6860,102 @@ export async function lifecycleHookStep(name, event) {
             );
             assert_eq!(std::fs::read_to_string(&user).unwrap(), text);
         }
+    }
+
+    /// A broken `command` is named without its value, which could hold a
+    /// token passed as an argument.
+    #[test]
+    fn codex_mcp_server_command_warning_does_not_echo_the_command() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            "[mcp_servers.neurostrata]\ncommand = \"/missing/program --token sk-example-secret\"\n",
+        )
+        .unwrap();
+        let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
+        assert!(
+            warnings.iter().any(|w| w.contains("does not exist")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("sk-example")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A project entry that sets `command` or `url` to an empty or non-text
+    /// value replaces the user's, so it is named even when the user's entry
+    /// works. A disabled entry with no `command` or `url` is not set up.
+    #[test]
+    fn codex_mcp_server_names_an_invalid_override_and_a_bare_disabled_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exe = tmp.path().join("neurostrata-mcp");
+        std::fs::write(&exe, b"").unwrap();
+        let user = tmp.path().join("codex-home/config.toml");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, codex_entry(&exe)).unwrap();
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        for text in [
+            "[mcp_servers.neurostrata]\ncommand = \"\"\n",
+            "[mcp_servers.neurostrata]\ncommand = 42\n",
+            "[mcp_servers.neurostrata]\nurl = \" \"\n",
+        ] {
+            std::fs::write(&cfg, text).unwrap();
+            let warnings = codex_check(tmp.path(), &exe, Some(&user));
+            assert!(
+                warnings.iter().any(|w| w.contains("empty or not text")),
+                "{text}: {warnings:?}"
+            );
+        }
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::write(&user, "[mcp_servers.neurostrata]\nenabled = false\n").unwrap();
+        let warnings = codex_check(tmp.path(), &exe, Some(&user));
+        assert!(
+            warnings.iter().any(|w| w.contains("no command or url")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A command that cannot be looked up is not called missing.
+    #[cfg(unix)]
+    #[test]
+    fn codex_mcp_server_says_when_a_command_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("neurostrata-mcp"), b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::metadata(locked.join("neurostrata-mcp")).is_ok() {
+            // Running as root: permissions do not stop the lookup.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, codex_entry(&locked.join("neurostrata-mcp"))).unwrap();
+        let warnings = codex_check(tmp.path(), Path::new("/x/neurostrata-mcp"), None);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("cannot be read")),
+            "{warnings:?}"
+        );
+    }
+
+    /// On Windows a command without an extension starts `<command>.exe`.
+    #[cfg(windows)]
+    #[test]
+    fn codex_mcp_server_accepts_a_command_without_exe_on_windows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("neurostrata-mcp.exe"), b"").unwrap();
+        let cfg = tmp.path().join(".codex/config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, codex_entry(&tmp.path().join("neurostrata-mcp"))).unwrap();
+        let warnings = codex_check(tmp.path(), Path::new("C:/x/neurostrata-mcp.exe"), None);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// The installer runs the check on a Codex project: the report carries
