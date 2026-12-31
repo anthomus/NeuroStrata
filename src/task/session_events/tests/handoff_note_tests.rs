@@ -651,3 +651,48 @@ async fn a_successor_start_carries_the_predecessors_excerpt() {
     );
     assert_eq!(handoff_count(&task), 1, "the excerpt is not written twice");
 }
+
+/// The handoff an end wrote reaches the next session that starts in the
+/// folder two days later, although the session held a later claim that
+/// carries no note (the note goes on the task it worked on last).
+#[tokio::test]
+async fn a_start_two_days_later_shows_the_handoff_the_last_session_left() {
+    let f = fixture().await;
+    seed(&f.store, "t-old", ("ses-a", None), &f.root(), NOW - 90).await;
+    seed(&f.store, "t-new", ("ses-a", None), &f.root(), NOW - 60).await;
+    agent_note(&f, "t-old", "ses-a", NOW - 30).await;
+    let end = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+    assert_eq!(end["ok"], json!(true), "{end}");
+    let start = send(
+        &f,
+        "admin",
+        event("start", "ses-b", &f.root()),
+        NOW + 2 * 86_400,
+    )
+    .await;
+    let shown: Vec<&str> = start["handoffs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a start reply carries handoffs: {start}"))
+        .iter()
+        .filter_map(|h| h["task_id"].as_str())
+        .collect();
+    assert_eq!(shown, vec!["t-old"], "{start}");
+}
+
+/// A compaction reply names the note it just wrote, even when the session
+/// holds a later claim without one.
+#[tokio::test]
+async fn a_compact_reply_names_its_note_beside_a_later_claim() {
+    let f = fixture().await;
+    seed(&f.store, "t-old", ("ses-a", None), &f.root(), NOW - 90).await;
+    seed(&f.store, "t-new", ("ses-a", None), &f.root(), NOW - 60).await;
+    agent_note(&f, "t-old", "ses-a", NOW - 30).await;
+    let reply = send(&f, "admin", event("compact", "ses-a", &f.root()), NOW + 5).await;
+    let shown: Vec<&str> = reply["handoffs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a compact reply carries handoffs: {reply}"))
+        .iter()
+        .filter_map(|h| h["task_id"].as_str())
+        .collect();
+    assert_eq!(shown, vec!["t-old"], "{reply}");
+}
