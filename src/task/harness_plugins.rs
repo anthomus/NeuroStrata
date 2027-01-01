@@ -6048,6 +6048,8 @@ mod tests {
 
     /// Claude Code's front matter as Claude Code reads it.
     fn claude_front_matter(md: &str) -> serde_yaml::Mapping {
+        // An older Windows clone may hold the shared file as CRLF.
+        let md = md.replace("\r\n", "\n");
         let rest = md.strip_prefix("---\n").expect("front matter opens");
         let end = rest.find("\n---\n").expect("front matter closes");
         serde_yaml::from_str(&rest[..end]).expect("front matter is YAML")
@@ -6089,7 +6091,11 @@ mod tests {
             Some(&serde_yaml::Value::from("NeuroStrata-Task-Agent"))
         );
         assert!(front.get("description").is_some());
-        let body = |md: &str| md.split_once("\n---\n").map(|(_, b)| b.to_string());
+        let body = |md: &str| {
+            md.replace("\r\n", "\n")
+                .split_once("\n---\n")
+                .map(|(_, b)| b.to_string())
+        };
         assert_eq!(body(&written), body(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD));
         // OpenCode's copy keeps its map.
         let shared = std::fs::read_to_string(tmp.path().join(".agents/agents/NeuroStrata-Task.md"))
