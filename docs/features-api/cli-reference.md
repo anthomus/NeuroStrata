@@ -608,6 +608,16 @@ Tests in the CLI binary that mutate process environment variables share a poison
 
 The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
 
+## Verification Note — Rust Edition 2024
+
+The `src/main.rs` change in the edition migration moves the crate to Rust edition
+2024 without touching the command surface: every command, flag, default and exit
+code in the command reference above is unchanged, and no output text or envelope
+field moved. Only source form changed — the Windows `MoveFileExW` `extern` block is
+now `unsafe extern`, environment mutations in the CLI tests are wrapped in `unsafe`,
+nested `if`s are merged into `let` chains, other lint fixes are applied, and the
+tree is reformatted with rustfmt's 2024 style edition.
+
 ## Test-Only CLI Binary Path Resolution
 
 The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
@@ -615,3 +625,9 @@ The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurost
 ## Verification Note — AC4 Target Classification Alignment
 
 The diagnostic call sites in `src/main.rs` now call `classify_normalizable_namespace_targets`, matching `post_ingest_normalize::normalize_namespace_targets` so CLI diagnostics classify only declaration rows normalization is allowed to rewrite while building `KnownIds` from all rows. No CLI subcommand name or flag changed.
+
+## Verification Note — Real-Time Mesh Forwarding & Learning Hardening
+
+- **`synaptic-mesh up`, `join-token`, and `peers`:** Forward to the running daemon's `POST /mesh/realtime` route by default so nodes attach to the live `LadybugStore` and `ThalamicBus`; `--foreground` runs locally without forwarding, and `--nats-url` requires building with `--features nats-mesh`.
+- **`learn train`, `promote`/`rollback`, and `learn reset --purge-observations`:** `learn train` honors the persisted pause state (`status.json`), uses disjoint calibration splits, refuses zero-data synthetic promotion, and mirrors the 4-file serving bundle (`model.onnx`, `manifest.json`, `calibration.json`, `tokenizer.json`) into the root cache before mutating `active_manifest.json` (both `promote` and `rollback` fail closed on copy errors without changing the manifest). Dataset builds propagate unreadable file errors and fail closed on malformed JSONL lines. `learn reset --purge-observations --confirm-purge` propagates directory deletion errors before zeroing counters or reporting success.
+- **`realization_status` CLI help:** Documents the valid enum values (`unknown|unimplemented|partial|implemented|external_only`).
