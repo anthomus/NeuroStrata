@@ -402,6 +402,39 @@ const EMBEDDED_NEUROSTRATA_SKILL_MD: &str =
 const EMBEDDED_NEUROSTRATA_TASK_AGENT_MD: &str =
     include_str!("../../.agents/agents/NeuroStrata-Task.md");
 const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
+
+/// Claude Code's copy of the task agent. The shared file's `tools:` is
+/// OpenCode's map (`bash: true`, ...); Claude Code reads `tools` as a list of
+/// tool names, finds none in a map and starts the agent with no tools. With
+/// no `tools` key it inherits the session's tools that Claude Code gives a
+/// subagent, Bash, Read and the NeuroStrata MCP tools included, so the key
+/// and its indented lines are left out of the front matter. The copy is
+/// written with LF line ends; an older Windows clone may still hold the
+/// shared file as CRLF.
+fn claude_task_agent_md(shared: &str) -> String {
+    let shared = shared.replace("\r\n", "\n");
+    let Some(rest) = shared.strip_prefix("---\n") else {
+        return shared;
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return shared;
+    };
+    let (front, body) = rest.split_at(end);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_tools = false;
+    for line in front.lines() {
+        if line.starts_with("tools:") {
+            in_tools = true;
+            continue;
+        }
+        if in_tools && line.starts_with([' ', '\t']) {
+            continue;
+        }
+        in_tools = false;
+        kept.push(line);
+    }
+    format!("---\n{}{body}", kept.join("\n"))
+}
 const SUBAGENT_GRAPH_FIRST_RULE_SNIPPET: &str = "\n- **NEUROSTRATA GRAPH-FIRST & SUBAGENT CONTEXT RULE:** Honor the `### NeuroStrata Task & Graph Context` (`subagent_prompt_injection`) block in your prompt — every `[rule]` entry is a binding architectural constraint. Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_related` / `neurostrata_search_memory` with `mode`: `hybrid` (default) + `include_references`: true / `neurostrata_sparql_query`). Never leave `TODO`, `FIXME`, `stub`, or `phase-2` deferrals.\n";
 
 /// Claude Code tools the installed PreToolUse hook runs for. NotebookEdit
@@ -3302,7 +3335,12 @@ fn sync_skills_and_agent_rules(
             skills_installed.push(cl_skill.to_string_lossy().to_string());
         }
         let cl_agent = project_root.join(".claude/agents/NeuroStrata-Task.md");
-        let _ = write_file_if_changed(&cl_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD, warnings);
+        // Also repairs a copy an older install wrote with OpenCode's tools map.
+        let _ = write_file_if_changed(
+            &cl_agent,
+            &claude_task_agent_md(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD),
+            warnings,
+        );
     }
 
     if let Some(home) = home_dir() {
@@ -6275,6 +6313,68 @@ mod tests {
         let patched =
             std::fs::read_to_string(&custom_agent_md).expect("read patched custom-worker.md");
         assert!(patched.contains("subagent_prompt_injection"));
+    }
+
+    /// Claude Code's front matter as Claude Code reads it.
+    fn claude_front_matter(md: &str) -> serde_yaml::Mapping {
+        // An older Windows clone may hold the shared file as CRLF.
+        let md = md.replace("\r\n", "\n");
+        let rest = md.strip_prefix("---\n").expect("front matter opens");
+        let end = rest.find("\n---\n").expect("front matter closes");
+        serde_yaml::from_str(&rest[..end]).expect("front matter is YAML")
+    }
+
+    #[test]
+    fn claude_task_agent_drops_the_tools_map_from_a_crlf_file() {
+        let crlf = "---\r\nname: a\r\ntools:\r\n  bash: true\r\n  read: true\r\ndescription: d\r\n---\r\n\r\nBody\n";
+        assert_eq!(
+            claude_task_agent_md(crlf),
+            "---\nname: a\ndescription: d\n---\n\nBody\n"
+        );
+    }
+
+    #[test]
+    fn claude_task_agent_has_no_opencode_tools_map_and_an_old_copy_is_repaired() {
+        // The installer also writes into the home folder: keep it empty.
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join(".claude/agents/NeuroStrata-Task.md");
+        std::fs::create_dir_all(agent.parent().unwrap()).expect("create .claude/agents");
+        // What older installs wrote: the shared file as it is.
+        std::fs::write(&agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD).expect("write old copy");
+        assert!(
+            claude_front_matter(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD)
+                .get("tools")
+                .is_some_and(serde_yaml::Value::is_mapping),
+            "the shared file carries OpenCode's map"
+        );
+
+        auto_install_detected_plugins(tmp.path(), ConfigNamespace::Set("TestProj"), Some("claude"));
+
+        let written = std::fs::read_to_string(&agent).expect("read Claude agent");
+        let front = claude_front_matter(&written);
+        assert!(front.get("tools").is_none(), "no tools key: {written}");
+        assert_eq!(
+            front.get("name"),
+            Some(&serde_yaml::Value::from("NeuroStrata-Task-Agent"))
+        );
+        assert_eq!(
+            front.get("description"),
+            claude_front_matter(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD).get("description")
+        );
+        assert!(front.get("description").is_some());
+        // The copy is written LF, whatever the shared file's line ends.
+        assert!(!written.contains('\r'), "{written}");
+        let body = |md: &str| md.split_once("\n---\n").map(|(_, b)| b.to_string());
+        assert_eq!(
+            body(&written),
+            body(&EMBEDDED_NEUROSTRATA_TASK_AGENT_MD.replace("\r\n", "\n"))
+        );
+        // OpenCode's copy keeps its map.
+        let shared = std::fs::read_to_string(tmp.path().join(".agents/agents/NeuroStrata-Task.md"))
+            .expect("read shared agent");
+        assert_eq!(shared, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD);
     }
 
     fn claude_pre_tool_use_matchers(root: &Path) -> Vec<(String, String)> {
