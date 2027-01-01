@@ -1,4 +1,5 @@
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -538,6 +539,54 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
             nous_hermes_shim.register(bad_ctx)
         self.assertIn("pre_tool_call", buf.getvalue())
         self.assertIn("hook registration boom", buf.getvalue())
+
+
+
+
+class TestShimProjectRoot(unittest.TestCase):
+    """The session's project comes from Hermes's session_cwd(), not the
+    Hermes program's own folder."""
+
+    def setUp(self):
+        self.fake_ctx = MagicMock()
+        self.registered_hooks = {}
+
+        def register_hook(name, callback):
+            self.registered_hooks[name] = callback
+
+        self.fake_ctx.register_hook = register_hook
+        self.roots = []
+
+        def fake_call_bridge(payload, project_root, config=None):
+            self.roots.append(project_root)
+            return {"ok": True, "result": {"decision": "allow"}}
+
+        patcher = patch.object(nous_hermes_shim, "call_bridge", fake_call_bridge)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_hook(self, **event):
+        nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
+        self.registered_hooks["pre_tool_call"](**event)
+        return self.roots[-1]
+
+    def test_session_cwd_names_the_project_when_the_event_does_not(self):
+        with tempfile.TemporaryDirectory() as project:
+            self.fake_ctx.session_cwd = lambda: project
+            root = self.run_hook(tool_name="delegate_task", args={})
+            self.assertEqual(root, os.path.realpath(project))
+
+    def test_a_folder_in_the_event_comes_first(self):
+        with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as other:
+            self.fake_ctx.session_cwd = lambda: other
+            root = self.run_hook(tool_name="write", args={}, cwd=project)
+            self.assertEqual(root, os.path.realpath(project))
+
+    def test_without_session_cwd_the_process_folder_is_used(self):
+        for session_cwd in (lambda: "", MagicMock(side_effect=AttributeError("old Hermes"))):
+            self.fake_ctx.session_cwd = session_cwd
+            root = self.run_hook(tool_name="write", args={})
+            self.assertEqual(root, os.path.realpath(os.getcwd()))
 
 
 if __name__ == "__main__":
