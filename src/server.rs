@@ -14144,8 +14144,9 @@ async fn handle_supersede_memory_result(
         .await
     };
 
-    // What the correction kept from the old memory comes first: a one-line
-    // correction that keeps stale file links otherwise reads as complete.
+    // The governs, related_to, contained_by and source fields carried over
+    // come first: a one-line correction that keeps stale file links otherwise
+    // reads as complete.
     let mut report = String::new();
     if !carried.is_empty() {
         report.push_str(&format!(
