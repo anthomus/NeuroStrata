@@ -3306,8 +3306,7 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
-  // A lookup still running when the budget ends is aborted, and the client
-  // is not left marked as hanging: the next daemon call still goes out.
+  // A lookup still running when the budget ends is aborted.
   it('PreToolUse delegate_task aborts a lookup past the budget', async () => {
     // Two task listings of 0.8 s each: the lookup starts at about 1.6 s and
     // would answer at 3.4 s, after the 3 s budget but within its own 2 s
@@ -3329,17 +3328,47 @@ describe('subagent launch fails closed without the Golden Rules', () => {
       await new Promise((done) => setTimeout(done, 100))
       assert.equal(counters.memoriesForFileLookups, 1)
       assert.equal(counters.abortedFileLookups, 1)
-      const listings = counters.taskList
-      const again = await handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'delegate_task',
-        tool_input: { tasks: [{ goal: 'a second launch' }] }
-      })
-      assert.equal(again.hookSpecificOutput.permissionDecision, 'allow')
-      assert.ok(counters.taskList > listings, 'no daemon call after the abort')
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  // The budget aborts with a reason, which leaves the client's `hangs` as it
+  // was; a plain abort reads as a hung daemon.
+  it('a lookup aborted with a reason does not mark the client as hanging', async () => {
+    const { server, url } = await createMockDaemonServer({
+      fileLookupDelayMs: 1000
+    })
+    const lookup = (client, controller) =>
+      client.callTool(
+        'neurostrata_memories_for_file',
+        { namespace: 'TestProject', path: 'src/a.rs' },
+        undefined,
+        false,
+        controller
+      )
+    try {
+      const withReason = new LifecycleClient({
+        endpoint: url,
+        token: null,
+        timeoutMs: 5000
+      })
+      const budget = new AbortController()
+      setTimeout(() => budget.abort(new Error('lookup budget spent')), 100)
+      await assert.rejects(lookup(withReason, budget))
+      assert.equal(withReason.hangs, false)
+      const plain = new LifecycleClient({
+        endpoint: url,
+        token: null,
+        timeoutMs: 5000
+      })
+      const bare = new AbortController()
+      setTimeout(() => bare.abort(), 100)
+      await assert.rejects(lookup(plain, bare))
+      assert.equal(plain.hangs, true)
+    } finally {
+      server.close()
     }
   })
 
