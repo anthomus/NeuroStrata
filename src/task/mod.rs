@@ -11785,19 +11785,20 @@ pub async fn handle_task_update(
         .task_field("history")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    // Whether a claim was live before this call: the save below renews
-    // `updated_at`, which is all a legacy claim's liveness reads.
-    let claim_live_before = {
+    // Who held a live claim before this call, as task_get's claim view reads
+    // it (a done row, an unreadable status and a legacy row without a claim
+    // object hold none): the save below renews the clocks liveness reads.
+    let holder_before = {
         let row = task.payload.metadata.get("task");
-        let now = chrono::Utc::now().timestamp();
-        matches!(
-            claim::liveness(
-                row.and_then(claim::read_claim).as_ref(),
-                claim::updated_at_of(row, now),
-                now
-            ),
-            KernelClaimState::Live
-        )
+        let view = claim::view_of(row, chrono::Utc::now().timestamp());
+        row.and_then(claim::read_claim)
+            .filter(|_| view["live"] == json!(true))
+            .map(|c| {
+                (
+                    c.holder.session_id.trim().to_string(),
+                    view["assignee"].clone(),
+                )
+            })
     };
     // Before an unclaim drops the worktree mark the claim recorded.
     let session_roots = session_file_roots_for(&args, &task);
@@ -12392,21 +12393,22 @@ pub async fn handle_task_update(
         reply.insert("changed".to_string(), Value::Object(changed));
     }
     // A note from a session that does not hold the task is allowed; the
-    // caller learns here that another session's live claim holds it. A done
-    // row's kept holder, an ended claim and a stale one do not count.
-    let held_live = claim_live_before
-        && task.status() != Status::Done
-        && !claim::is_unheld(task.payload.metadata.get("task"));
-    // A call without a session is not known to be another session.
-    if held_live
-        && effective_session.is_some()
-        && caller_session.is_some()
-        && !caller_matches_holder
-    {
-        reply.insert(
-            "held_by_another_session".to_string(),
-            json!({ "assignee": holder.assignee }),
-        );
+    // caller learns here that another session's live claim holds it. A call
+    // without a known session is not known to be another session, and a
+    // claim this call released is no longer held.
+    if let Some((holder_session, holder_name)) = &holder_before {
+        let caller = caller_session.as_deref();
+        if claim::is_session(Some(holder_session))
+            && claim::is_session(caller)
+            && caller != Some(holder_session.as_str())
+            && task.status() != Status::Done
+            && !claim::is_unheld(task.payload.metadata.get("task"))
+        {
+            reply.insert(
+                "held_by_another_session".to_string(),
+                json!({ "assignee": holder_name }),
+            );
+        }
     }
     let nudge = ruling_nudge(&id, note.as_deref());
     if !nudge.is_null() {
@@ -23564,7 +23566,8 @@ mod tests {
         assert!(parsed.get("graph_lookup_nudge").is_none(), "{reply}");
     }
 
-    /// The update reply leaves out the task summary and the full note: it
+    /// The update reply leaves out the task summary and all but the note's
+    /// first 80 characters: it
     /// carries the id, title and status, the transition, the stored values of
     /// the fields it set, and a proof of the note. The caller usually has the
     /// summary from the create or claim; otherwise task_get returns it.
@@ -23615,7 +23618,22 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert_eq!(actual, expected, "{reply}");
+        assert!(expected.is_subset(&actual), "{reply}");
+        // Keys are added only when they apply, so another one may join later;
+        // what this reply left out must stay out.
+        for gone in [
+            "task",
+            "appended",
+            "namespace",
+            "graph_queries_count",
+            "graph_lookup_nudge",
+            "renamed",
+            "redactions",
+            "ruling_nudge",
+            "held_by_another_session",
+        ] {
+            assert!(!actual.contains(gone), "{gone}: {reply}");
+        }
         assert!(!reply.contains("a long description"), "{reply}");
         assert_eq!(parsed["id"], json!(id));
         assert_eq!(parsed["title"], "the work");
@@ -23669,7 +23687,22 @@ mod tests {
         let expected: std::collections::BTreeSet<&str> = ["id", "title", "status", "note_saved"]
             .into_iter()
             .collect();
-        assert_eq!(actual, expected, "{reply}");
+        assert!(expected.is_subset(&actual), "{reply}");
+        // Keys are added only when they apply, so another one may join later;
+        // what this reply left out must stay out.
+        for gone in [
+            "task",
+            "appended",
+            "namespace",
+            "graph_queries_count",
+            "graph_lookup_nudge",
+            "renamed",
+            "redactions",
+            "ruling_nudge",
+            "held_by_another_session",
+        ] {
+            assert!(!actual.contains(gone), "{gone}: {reply}");
+        }
         assert_eq!(noted["title"], "renamed work");
         assert_eq!(noted["note_saved"]["chars"], json!(13));
     }
@@ -26408,6 +26441,9 @@ mod tests {
         )
         .await;
         assert!(!reply.contains(key), "{reply}");
+        assert!(!reply.starts_with("ERROR"), "the rename is saved: {reply}");
+        let (_, renamed) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+        assert_eq!(renamed.content, "new title");
 
         // A note-only update of a row whose stored title still holds a
         // secret does not send the secret back in the reply's title.
@@ -33410,17 +33446,18 @@ mod tests {
         assert_eq!(status_of(&store, "MyProj", &own).await, Status::InProgress);
         let padded = note_by(own.clone(), " ses_a ").await;
         assert!(padded.get("held_by_another_session").is_none(), "{padded}");
-        let sessionless = handle_task_update(
-            json!({ "namespace": "MyProj", "id": own, "note": "no session" }),
-            emb(),
-            store.clone(),
-        )
-        .await;
-        let sessionless: Value = serde_json::from_str(&sessionless).expect(&sessionless);
-        assert!(
-            sessionless.get("held_by_another_session").is_none(),
-            "{sessionless}"
-        );
+        for session in [None, Some(""), Some("unknown")] {
+            let mut args = json!({ "namespace": "MyProj", "id": own, "note": "no session" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let text = handle_task_update(args, emb(), store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect(&text);
+            assert!(
+                reply.get("held_by_another_session").is_none(),
+                "{session:?}: {reply}"
+            );
+        }
         let other = note_by(own.clone(), "ses_b").await;
         assert_eq!(
             other["held_by_another_session"],
