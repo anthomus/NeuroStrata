@@ -3747,10 +3747,26 @@ fn persist_session_file_classified(
         RuleLines::Without(ids) => {
             if let Some(Value::Array(lines)) = active.get_mut("golden_rules") {
                 let before = lines.len();
+                // An id may hold ": " itself, so a line is matched against each
+                // id rather than parsed. One id that begins another may drop a
+                // line too many, never one too few.
                 lines.retain(|line| {
-                    let line = line.as_str().and_then(|line| line.split_once("] "));
-                    let id = line.and_then(|(_, rest)| rest.split_once(": "));
-                    !id.is_some_and(|(id, _)| ids.contains(id))
+                    let Some(line) = line.as_str() else {
+                        return true;
+                    };
+                    if let Some(named) = line
+                        .strip_prefix("(+")
+                        .and_then(|rest| rest.split_once(" more Golden Rules: ids "))
+                    {
+                        return !ids.iter().any(|id| named.1.contains(id.as_str()));
+                    }
+                    let Some((_, rest)) = line.split_once("] ") else {
+                        return true;
+                    };
+                    !ids.iter().any(|id| {
+                        rest.strip_prefix(id.as_str())
+                            .is_some_and(|after| after.starts_with(": "))
+                    })
                 });
                 if lines.len() < before {
                     // It numbers the lines, so it no longer fits them.

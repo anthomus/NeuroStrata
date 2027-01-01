@@ -1036,6 +1036,36 @@ fn a_failed_read_still_drops_a_rule_that_became_restricted() {
     }
 }
 
+/// A failed read drops a rule that became restricted also when its id holds
+/// ": ", and a notice that names it.
+#[test]
+fn a_failed_read_drops_a_restricted_id_with_a_colon_and_its_notice() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        let id = "MyProj::foo: bar";
+        put_rule(&store, NS, id, "pinned rule", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        let line = format!("[rule] {id}: ALWAYS: pinned rule");
+        let notice = format!("(+1 more Golden Rules: ids {id}; call neurostrata_get_snapshot)");
+        let mut file = stored_session(root);
+        let lines = file["golden_rules"].as_array_mut().unwrap();
+        assert!(lines.contains(&json!(line)), "{file}");
+        lines.push(json!(notice));
+        let path = session_events::active_session_path(root);
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let secret = json!({ "pinned": true, "visible_to": ["alice"] });
+        put_rule(&store, NS, id, "changed text", secret).await;
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        refresh_session_file_after_memory_mutation(&faulty, NS, &args).await;
+        let file = stored_session(root);
+        assert_eq!(file["golden_rules"], json!(CURRENT_LINES), "{file}");
+    });
+}
+
 /// A change to a global rule reaches the file of the project it was made from,
 /// found by its root marker. Another project's file waits for its own write.
 #[test]
