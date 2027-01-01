@@ -94,18 +94,28 @@ pub struct LadybugStore {
     ///
     /// Taking a turn here converts a random failure into a short wait. Writes
     /// are milliseconds now that checkpointing has left the request path, and
-    /// the caller's deadline covers the wait as well as the write. The
-    /// checkpoint deliberately does NOT take this lock: it waits for
-    /// transactions to drain, so holding writers out for its duration would
-    /// recreate the stall it was moved out of the request path to avoid.
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// the caller's deadline covers the wait as well as the write.
+    ///
+    /// Writers and checkpoints take the write side and exclude everyone, so a
+    /// checkpoint never runs beside a read or a write; readers take the
+    /// read side and share it with other readers, never with a writer (see
+    /// `read_with_turn_within`). tokio's RwLock is fair, so a queued writer
+    /// is not starved by a stream of readers.
+    store_turn: Arc<tokio::sync::RwLock<()>>,
+    /// Bounds how many reads are inside the engine at once (see
+    /// [`MAX_CONCURRENT_READS`]). Shared by every handle on one database,
+    /// like `store_turn`, because the buffer pool belongs to the database.
+    read_permits: Arc<tokio::sync::Semaphore>,
+    /// Which reads overlapped (see [`ReadOverlap`]). Shared by every handle
+    /// on one database, like `read_permits`.
+    read_overlap: Arc<ReadOverlap>,
     /// Monotonic count of writes dispatched on this database, shared by every
-    /// handle opened on the same file (it lives beside `write_lock`). The
+    /// handle opened on the same file (it lives beside `store_turn`). The
     /// row-identity audit samples it around its keyset walk: a balanced
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
     write_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Who holds `write_lock` now, shared like the lock.
+    /// Who holds `store_turn` now, shared like the turn.
     turn_holder: HolderSlot,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
@@ -141,6 +151,9 @@ pub struct LadybugStore {
     pub metrics: Arc<crate::time_series::TimeSeriesStore>,
     /// Optional disk-backed Tantivy full-text index, opened lazily.
     pub tantivy_lexical: Arc<std::sync::RwLock<Option<crate::lexical::TantivyLexicalIndex>>>,
+    /// Namespaces whose Tantivy refresh failed after a pointer change. The next
+    /// search rebuilds them: the open index may lack rows the pointer reaches.
+    tantivy_refresh_failed: std::sync::Mutex<HashSet<String>>,
     /// Embedding-space identity registry (Composite Recommendation #11):
     /// the first `EmbeddingDescriptor` recorded per namespace in `init` is
     /// authoritative for the store's lifetime; a later descriptor that fails
@@ -444,8 +457,10 @@ use self::turn::{
 };
 pub use self::turn::{BusyRetry, is_store_busy};
 #[cfg(test)]
-use self::turn::{HolderMark, StoreTurn, warn_if_still_held};
-use self::turn::{HolderSlot, READ_TURN_BUDGET, bounded};
+use self::turn::{
+    HolderMark, RunningRead, StoreTurn, wait_for_turn, warn_if_still_held, warn_if_waiter_stalled,
+};
+use self::turn::{HolderSlot, MAX_CONCURRENT_READS, READ_TURN_BUDGET, ReadOverlap, bounded};
 pub(crate) use self::turn::{as_current_caller, in_background, with_store_caller};
 use self::wal_probe::{WalSide, try_wal_pair_sizes, wal_pair_sizes};
 
@@ -461,9 +476,9 @@ use self::limits::{
     estimate_action_write_bytes, estimate_bulk_delete_bytes, estimate_edge_pairs_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
     estimate_memory_write_bytes, estimate_upsert_write_bytes, explain_engine_error,
-    measure_store_bytes_at, migration_write_budget, resolved_store_limits, store_full_error,
-    verifying_config, verifying_config_for, with_store_limits_at, would_exceed_cap,
-    write_queue_wait_budget, write_timeout, write_turn_budget,
+    measure_store_bytes_at, migration_write_budget, pool_full_text, resolved_store_limits,
+    store_full_error, verifying_config, verifying_config_for, with_store_limits_at,
+    would_exceed_cap, write_queue_wait_budget, write_timeout, write_turn_budget,
 };
 
 #[cfg(test)]
@@ -911,7 +926,10 @@ fn resolve_target_on_write(
     if namespace == QUARANTINE_NAMESPACE {
         return crate::traits::TargetResolution::Missing;
     }
-    let active_gen = active_generation_of(conn, namespace);
+    let active_gen = match active_generation_of(conn, namespace) {
+        Ok(generation) => generation,
+        Err(e) => return crate::traits::TargetResolution::Failed(e.to_string()),
+    };
     let candidates = declared_target_candidates(namespace, active_gen, declared)
         .iter()
         .map(|c| format!("'{}'", escape_ladybug_string(c)))

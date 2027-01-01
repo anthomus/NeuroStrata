@@ -53,6 +53,10 @@ pub enum Fault {
     /// An incident edge table's `table_info` probe fails while reading the
     /// evidence used to recover a NULL namespace (`#4`).
     EdgeTableInfoProbe,
+    /// A generation-pointer read runs out of buffer pool.
+    GenerationPointersPoolFull,
+    /// A generation-pointer read fails with any other engine error.
+    GenerationPointersRead,
     /// The managed ontology projection drop fails after the delete it
     /// accompanies, so only the caller's transaction can restore both.
     OntologyProjectionDrop,

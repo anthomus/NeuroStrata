@@ -219,7 +219,7 @@ async fn migration_write_queue_wait_times_out_promptly_while_turn_held() {
     let store = open(&db);
     store.init("ns").await.expect("init store");
 
-    let _held = store.write_lock.clone().lock_owned().await;
+    let _held = store.store_turn.clone().write_owned().await;
     let start = std::time::Instant::now();
     let err = store
         .write_with_deadline_migration("held migration", |_conn| Ok(()))
@@ -264,7 +264,7 @@ async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
     let store = open(&db);
     store.init("ns").await.expect("init store");
 
-    let held = store.write_lock.clone().lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let start = std::time::Instant::now();
     let err = store
         .write_with_deadline_admitted(
@@ -315,7 +315,7 @@ async fn queued_write_execution_budget_starts_after_turn_acquired() {
     let store = open(&db);
     store.init("ns").await.expect("init store");
 
-    let held = store.write_lock.clone().lock_owned().await;
+    let held = store.store_turn.clone().write_owned().await;
     let releaser = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
         drop(held);

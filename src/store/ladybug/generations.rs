@@ -34,6 +34,7 @@ use super::is_archived;
 use super::is_retired_at;
 use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
+use super::pool_full_text;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
 use super::relation_key;
@@ -51,6 +52,8 @@ use super::ingest_pointers_of;
 use super::previous_generations_of;
 #[cfg(test)]
 use super::staging_generations_of;
+#[cfg(test)]
+use crate::store::ladybug::fault_injection;
 
 impl ActiveGenerations {
     #[cfg(test)]
@@ -59,7 +62,7 @@ impl ActiveGenerations {
     }
 
     /// For a caller that keeps what it filters with the answer, as an index
-    /// load does: a failed read is an error, not "no pointers".
+    /// load does: any failed read is an error, not "no pointers".
     pub(super) fn read_checked(conn: &Connection, namespace: &str) -> Result<Self> {
         checked_generations_by_source_of(conn, namespace).map(Self::of)
     }
@@ -1235,36 +1238,12 @@ pub(super) const NORMATIVE_RELEVANCE_FLOOR: f32 = 0.20;
 /// carried: the latest tree is the best available answer. A query that cannot
 /// run reports `0` rather than failing, so resolution degrades to "no
 /// generation" instead of erroring out of a write it is only trying to guide.
-pub(super) fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    match conn.query(&query) {
-        Ok(rows) => {
-            let mut latest: u64 = 0;
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // Disposition: mirror this query's failure handling (warn, report none).
-                        tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-                        return 0;
-                    }
-                };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>()
-                    && g > 0
-                {
-                    latest = latest.max(g as u64);
-                }
-            }
-            latest
-        }
-        Err(e) => {
-            tracing::warn!("active_generation_of query failed for {namespace}: {e}");
-            0
-        }
-    }
+/// Only a full buffer pool is an error: the target is then unresolved, not
+/// missing.
+pub(super) fn active_generation_of(conn: &Connection, namespace: &str) -> Result<u64> {
+    let latest =
+        active_generations_checked(conn, namespace).map(|gens| gens.into_iter().max().unwrap_or(0));
+    no_generations_unless_pool_full(&format!("active_generation_of {namespace}"), latest)
 }
 
 /// One active-generation pointer. The query already filters `> 0`, so a
@@ -1395,7 +1374,7 @@ pub(super) fn active_generations_checked(
         escape_ladybug_string(namespace)
     );
     let mut gens = std::collections::HashSet::new();
-    for row in conn.query(&query)? {
+    for row in query_generation_pointers(conn, &query)? {
         let row = row.row_result()?;
         let generation = active_generation_pointer_of(&row[0], namespace)?;
         if generation > 0 {
@@ -1411,55 +1390,41 @@ pub(super) fn active_generations_checked(
 pub(super) fn active_generations_of(
     conn: &Connection,
     namespace: &str,
-) -> std::collections::HashSet<u64> {
-    match active_generations_checked(conn, namespace) {
-        Ok(gens) => gens,
-        Err(e) => {
-            tracing::warn!("active_generations_of query failed: {e}");
-            std::collections::HashSet::new()
-        }
-    }
+) -> Result<std::collections::HashSet<u64>> {
+    no_generations_unless_pool_full(
+        "active_generations_of",
+        active_generations_checked(conn, namespace),
+    )
 }
 
 /// The active `(namespace, generation)` pairs across every namespace, for the
 /// whole-graph read surface (`export_graph`). A generation-scoped node whose
 /// pair is absent was superseded by a later publish and is dropped.
+///
+/// A read that fails part way reports no pairs at all, like a failed query. A
+/// full buffer pool is returned as an error.
 pub(super) fn all_active_generations(
     conn: &Connection,
-) -> std::collections::HashSet<(String, u64)> {
-    let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
-    let mut pairs = std::collections::HashSet::new();
-    match conn.query(query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pair set would let
-                        // generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("all_active_generations query failed: {e}");
-                        return std::collections::HashSet::new();
-                    }
-                };
-                let ns = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>()
-                    && g > 0
-                {
-                    pairs.insert((ns, g as u64));
-                }
+) -> Result<std::collections::HashSet<(String, u64)>> {
+    let read = || -> Result<std::collections::HashSet<(String, u64)>> {
+        let query = "MATCH (g:IngestGeneration) WHERE g.active_generation > 0 RETURN g.namespace, g.active_generation";
+        let mut pairs = std::collections::HashSet::new();
+        for row in query_generation_pointers(conn, query)? {
+            let row = row.row_result()?;
+            let ns = if let lbug::Value::String(s) = &row[0] {
+                s.clone()
+            } else {
+                continue;
+            };
+            if let Ok(g) = format!("{}", row[1]).parse::<i64>()
+                && g > 0
+            {
+                pairs.insert((ns, g as u64));
             }
         }
-        Err(e) => {
-            tracing::warn!("all_active_generations query failed: {e}");
-        }
-    }
-    pairs
+        Ok(pairs)
+    };
+    no_generations_unless_pool_full("all_active_generations", read())
 }
 
 /// The bare ids in `kept` (bare id -> (generation, index), as a filtered
@@ -1542,7 +1507,7 @@ fn bare_ids_with_a_newer_active_twin(
     Ok(shadowed)
 }
 
-/// [`active_generations_by_source_of`], with a failed read reported as such.
+/// [`active_generations_by_source_of`], with every failed read reported as such.
 pub(crate) fn checked_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
@@ -1554,7 +1519,7 @@ pub(crate) fn checked_generations_by_source_of(
     let mut by_source = HashMap::new();
     let mut active_set = std::collections::HashSet::new();
     let mut max_non_doc: Option<i64> = None;
-    for row in conn.query(&query)? {
+    for row in query_generation_pointers(conn, &query)? {
         let row = row.row_result()?;
         let source_key = format!("{}", row[0]);
         let generation_no = match format!("{}", row[1]).parse::<i64>() {
@@ -1705,38 +1670,73 @@ pub(super) fn snapshot_generation_of(value: &lbug::Value, namespace: &str) -> Re
     })
 }
 
-/// The generation currently active for one source (`0` = none published).
+/// Lets a failed generation-pointer read degrade to "no generations", except
+/// when the engine ran out of buffer pool.
+///
+/// A store without the pointer table yet has nothing superseded, so most
+/// failures may read as "no generations". A full pool says nothing about the
+/// pointers: reading it as empty would return superseded rows as current, or
+/// hide current ones, in a reply that looks like a success. That error goes to
+/// the caller, and a read that overlapped another reports it as busy
+/// ([`super::turn::read_pool_full_as_busy`]).
+pub(super) fn no_generations_unless_pool_full<T: Default>(
+    what: &str,
+    read: Result<T>,
+) -> Result<T> {
+    match read {
+        Err(e) if pool_full_text(&e).is_none() => {
+            tracing::warn!("{what} query failed: {e}");
+            Ok(T::default())
+        }
+        read => read,
+    }
+}
+
+/// The generation currently active for one source (`0` = none published, or
+/// the read failed for any reason but a full buffer pool).
 pub(super) fn active_generation_of_source(
     conn: &Connection,
     namespace: &str,
     source_key: &str,
-) -> u64 {
-    let key = crate::parser::ingest::generation_key(namespace, source_key);
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
-        escape_ladybug_string(&key)
-    );
-    match conn.query(&query) {
-        Ok(mut rows) => match rows.next() {
-            Some(row) => match row.row_result() {
-                Ok(row) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
-                Err(e) => {
-                    // Disposition: mirror this query's failure handling (warn, report none).
-                    tracing::warn!(
-                        "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-                    );
-                    0
-                }
-            },
-            None => 0,
-        },
-        Err(e) => {
-            tracing::warn!(
-                "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
-            );
-            0
-        }
+) -> Result<u64> {
+    let read = || -> Result<u64> {
+        let key = crate::parser::ingest::generation_key(namespace, source_key);
+        let query = format!(
+            "MATCH (g:IngestGeneration) WHERE g.id = '{}' RETURN g.active_generation",
+            escape_ladybug_string(&key)
+        );
+        let row = query_generation_pointers(conn, &query)?
+            .next()
+            .map(|row| row.row_result())
+            .transpose()?;
+        Ok(row.map_or(0, |row| {
+            format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64
+        }))
+    };
+    no_generations_unless_pool_full(
+        &format!("active_generation_of_source ({namespace}, {source_key})"),
+        read(),
+    )
+}
+
+/// Runs a query that reads active-generation pointers. Every reader of them
+/// goes through here, so a test can fail that read on its own.
+pub(super) fn query_generation_pointers<'a>(
+    conn: &Connection<'a>,
+    query: &str,
+) -> Result<lbug::QueryResult<'a>> {
+    if fault_injected!(GenerationPointersPoolFull) {
+        return Err(anyhow::anyhow!(
+            "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no \
+             memory could be freed!"
+        ));
     }
+    if fault_injected!(GenerationPointersRead) {
+        return Err(anyhow::anyhow!(
+            "Binder exception: Table IngestGeneration does not exist."
+        ));
+    }
+    Ok(conn.query(query)?)
 }
 
 /// The body of [`LadybugStore::list_rows_where`] on a connection the caller

@@ -71,7 +71,7 @@ impl LadybugStore {
         }
     }
 
-    /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
+    /// Executes `f` against an `ontobug::Catalog` while holding `self.store_turn`
     /// across both schema initialization and the caller's catalog operation.
     ///
     /// Only the explicit catalog `project` operator command uses this wrapper:

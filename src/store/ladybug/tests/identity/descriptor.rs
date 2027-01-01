@@ -93,7 +93,7 @@ async fn row_identity_audit_flags_balanced_writes_and_clears_when_quiet() {
     // Hold the writer turn so the audit is mid-walk when the replacement
     // is submitted, then release it. The replacement keeps COUNT(*)
     // equal, so only the write generation can witness it.
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let audit_fut = store.audit_row_identity_at_init();
     let write_fut = store.put_record(
         "probe",

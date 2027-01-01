@@ -91,6 +91,8 @@ pub(super) use self::publication::reconcile_publication_journaled;
 pub(super) use self::publication::recover_interrupted_publications;
 
 use super::HolderSlot;
+use super::MAX_CONCURRENT_READS;
+use super::ReadOverlap;
 use super::db_alias_key;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,20 +104,22 @@ use std::sync::Arc;
 /// opens would let a stale classification survive a changed embedder
 /// configuration.
 pub(super) struct DbAliasState {
-    pub(super) write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) store_turn: Arc<tokio::sync::RwLock<()>>,
+    pub(super) read_permits: Arc<tokio::sync::Semaphore>,
+    pub(super) read_overlap: Arc<ReadOverlap>,
     /// Bumped by every write turn on this database, so an observer (the
     /// row-identity audit) can witness writes that leave row counts
     /// unchanged. Shared across this process's handles exactly like
-    /// `write_lock` (#579). It is an in-process witness, not a cross-process
+    /// `store_turn` (#579). It is an in-process witness, not a cross-process
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     pub(super) write_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Who holds `write_lock` right now. Shared exactly like the lock, so
-    /// every alias of one file reports the same holder.
+    /// Who holds `store_turn` right now. Shared exactly like the turn, so
+    /// every alias of one file reports the same holders.
     pub(super) turn_holder: HolderSlot,
     /// Bumped by every alias rewrite on this database, so each handle can
     /// detect that its cached alias map predates a publication on a sibling
-    /// handle. Shared exactly like `write_lock`; a different database has its
+    /// handle. Shared exactly like `store_turn`; a different database has its
     /// own epoch.
     pub(super) legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -131,7 +135,9 @@ pub(super) fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .entry(key)
         .or_insert_with(|| {
             Arc::new(DbAliasState {
-                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                store_turn: Arc::new(tokio::sync::RwLock::new(())),
+                read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS)),
+                read_overlap: Arc::new(ReadOverlap::default()),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_holder: HolderSlot::default(),
                 legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),

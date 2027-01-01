@@ -4,6 +4,7 @@ use super::ArmRequest;
 use super::CheckpointLatch;
 use super::Dirty;
 use super::HashMap;
+use super::HashSet;
 use super::LATCHED_CLOSE_OPEN_HINT;
 use super::LadybugStore;
 use super::LegacyPrimaryKeyMigrationError;
@@ -348,7 +349,9 @@ impl LadybugStore {
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
             checkpoints,
-            write_lock: Arc::clone(&alias_state.write_lock),
+            store_turn: Arc::clone(&alias_state.store_turn),
+            read_permits: Arc::clone(&alias_state.read_permits),
+            read_overlap: Arc::clone(&alias_state.read_overlap),
             write_generation: Arc::clone(&alias_state.write_generation),
             turn_holder: Arc::clone(&alias_state.turn_holder),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
@@ -365,6 +368,7 @@ impl LadybugStore {
                 crate::time_series::SeriesConfig::default(),
             )),
             tantivy_lexical: Arc::new(std::sync::RwLock::new(None)),
+            tantivy_refresh_failed: std::sync::Mutex::new(HashSet::new()),
             embedding_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             embed_config_dir: crate::embed::config_dir(),
             serving_descriptor: std::sync::Mutex::new(None),

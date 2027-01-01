@@ -601,7 +601,7 @@ async fn ontobug_catalog_marks_dirty_only_after_the_turn_is_held() {
 
     // A caller that gave up while queued dispatched nothing, so it must
     // not mark the store dirty for a checkpoint to flush.
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let queued = store.with_ontobug_catalog(|_| Ok::<(), ontobug::Error>(()));
     let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), queued).await;
     assert!(timed_out.is_err(), "a held turn must not be acquired");

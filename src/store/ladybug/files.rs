@@ -25,6 +25,7 @@ use super::is_registry_row;
 use super::is_retired_at;
 use super::is_store_busy;
 use super::parse_metadata_or_warn;
+use super::pool_full_text;
 use super::row_source_key;
 use super::split_scoped_id;
 use super::stop_checkpoints_after_failure;
@@ -1253,20 +1254,22 @@ impl LadybugStore {
                 // same set `list` reads).
                 let active_gens: std::collections::HashSet<u64> = match &source {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, s);
+                        let g = active_generation_of_source(conn, &ns, s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 // Read in the same store turn as `active_gens`. A failed read
                 // is `None`: the fallback then keeps other worktrees' pins out.
+                // A full buffer pool fails the read instead, as it does above.
                 let published_gens = match &source {
                     Some(_) => match active_generations_checked(conn, &ns) {
                         Ok(gens) => Some(gens),
+                        Err(error) if pool_full_text(&error).is_some() => return Err(error),
                         Err(error) => {
                             tracing::warn!(
                                 "memories_for_file could not read published generations: {error}"

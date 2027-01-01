@@ -647,7 +647,7 @@ impl VectorStore for LadybugStore {
         // The turn is held across the CHECKPOINT and every file copy, so a
         // writer of this process cannot interleave a write between the
         // flush and the copies (issue #95). It cannot travel through
-        // `with_conn`: that takes `write_lock` itself, and tokio's Mutex
+        // `with_conn`: that takes `store_turn` itself, and tokio's RwLock
         // is not reentrant — so the turn is acquired here, handed to the
         // blocking task through `write_owning_turn`, and kept for the
         // copies below. An external writer (another process, or the same
@@ -715,10 +715,7 @@ impl VectorStore for LadybugStore {
         // The duration and success of every real checkpoint is recorded so
         // `compute_storage_status` reports actual hygiene, not constants.
         let started = std::time::Instant::now();
-        let latch = self.checkpoints.clone();
-        let run = self
-            .with_conn(move |conn| Ok(guarded_checkpoint(conn, &latch)))
-            .await;
+        let run = self.checkpoint_holding_the_turn().await;
         let outcome = match run {
             // The latch skipped it: no CHECKPOINT ran, so nothing is recorded
             // as a failed one. The latch counted the skip itself (#211).
@@ -1059,7 +1056,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
-        self.with_conn(move |conn| Ok(active_generation_of_source(conn, &namespace, &source_key)))
+        self.with_conn(move |conn| active_generation_of_source(conn, &namespace, &source_key))
             .await
     }
 

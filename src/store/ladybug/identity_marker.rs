@@ -552,7 +552,7 @@ impl LadybugStore {
     /// under that instance's writer's turn; a write landing after it
     /// — from a primed non-canonical writer in this instance, or,
     /// needing no priming at all, from a second `LadybugStore`
-    /// instance on the same database, whose `write_lock` is a
+    /// instance on the same database, whose `store_turn` is a
     /// different per-Self lock — must never be stamped over as if
     /// the store were pristine. An earlier shape of this step
     /// re-attested inside a fresh writer's turn but executed the
@@ -567,7 +567,7 @@ impl LadybugStore {
     /// writer turn of this instance ends between the attestation and
     /// the stamp, and the stamp is never consumed from a result
     /// parked across the turn boundary. That guarantee is scoped to
-    /// writers sharing this instance's turn: `write_lock` is
+    /// writers sharing this instance's turn: `store_turn` is
     /// per-`Self`, so a second `LadybugStore` instance co-open on
     /// the same database is outside it. Whether co-open is possible
     /// at all is unproven in-tree; the cross-instance residual is

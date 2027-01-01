@@ -99,6 +99,7 @@ async fn other_errors_are_not_retried() {
             budget: Duration::from_millis(250),
             dispatched: true,
             held_by: None,
+            reason: None,
         }
         .into()
     };

@@ -540,7 +540,7 @@ impl LadybugStore {
             // stamp — from a primed non-canonical writer in this
             // instance, or, with no priming at all, from a second
             // LadybugStore instance on the same database, whose
-            // per-Self `write_lock` shares no turn with this one —
+            // per-Self `store_turn` shares no turn with this one —
             // and the stamp alone re-checks only cached state and
             // serving == configured, so it would record a pristine
             // identity over live data (overseer panel condition 3,

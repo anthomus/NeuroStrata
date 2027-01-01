@@ -143,7 +143,7 @@ fn write_queue_wait_parses_every_shape() {
 #[tokio::test]
 async fn a_turn_wait_past_its_budget_returns_typed_store_busy() {
     let (_dir, store) = fresh_store().await;
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
 
     let err = match store
         .acquire_write_turn_within(
@@ -170,7 +170,7 @@ async fn a_turn_wait_past_its_budget_returns_typed_store_busy() {
 async fn store_busy_is_recoverable_in_under_five_seconds() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
     let (_dir, store) = fresh_store().await;
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
 
     let busy = match store
         .read_with_turn_within("reading a memory", Duration::from_millis(20), |_| Ok(7u8))
@@ -246,7 +246,7 @@ async fn a_write_error_after_mutation_keeps_the_dirty_flag() {
 #[tokio::test]
 async fn a_write_cancelled_before_dispatch_neither_dispatches_nor_marks_dirty() {
     let (_dir, store) = fresh_store().await;
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let dispatched = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&dispatched);
 
@@ -286,18 +286,18 @@ async fn a_cancelled_write_leaves_the_turn_free_once_the_statement_ends() {
     // The caller is gone, but the statement is still running and must
     // keep the turn until it actually finishes.
     assert!(
-        Arc::clone(&store.write_lock).try_lock().is_err(),
+        Arc::clone(&store.store_turn).try_write().is_err(),
         "the turn was released while the statement was still running"
     );
 
     release_tx.send(()).expect("release the statement");
     wait_until(
-        || Arc::clone(&store.write_lock).try_lock().is_ok(),
+        || Arc::clone(&store.store_turn).try_write().is_ok(),
         Duration::from_secs(2),
     )
     .await;
     assert!(
-        Arc::clone(&store.write_lock).try_lock().is_ok(),
+        Arc::clone(&store.store_turn).try_write().is_ok(),
         "the turn is free once the statement has ended"
     );
 }
