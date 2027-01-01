@@ -11854,18 +11854,25 @@ async function resolveActiveTaskFromDaemonInner(
 async function collectSubagentExtraContext(
   prompt: string,
   namespace: string,
-  injection: string
+  injection: string,
+  deadline?: number
 ): Promise<string> {
   const extraLines: string[] = [injection]
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
+    const left = deadline === undefined ? Infinity : deadline - Date.now()
+    if (left <= 0) break
     try {
-      const snippets = await recallMemoriesForSubagentFile(
-        namespace,
-        fp,
-        seenInPrompt
-      )
+      const lookup = recallMemoriesForSubagentFile(namespace, fp, seenInPrompt)
+      const snippets = Number.isFinite(left)
+        ? await Promise.race([
+            lookup,
+            new Promise<string[]>((done) =>
+              setTimeout(() => done([]), left).unref?.()
+            )
+          ])
+        : await lookup
       extraLines.push(...snippets)
     } catch {
       // prefetch failures never block subagent injection
@@ -11873,6 +11880,11 @@ async function collectSubagentExtraContext(
   }
   return extraLines.join('\n')
 }
+
+// How long one launch may spend on the optional file memories of all its
+// prompts together: Hermes kills a guard hook after 5 s, and the Golden
+// Rules block alone is enough to launch.
+const SUBAGENT_PREFETCH_BUDGET_MS = 2000
 
 /**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
@@ -12100,6 +12112,7 @@ export async function guardSubagentPromptInjection(
       }
     }
   }
+  const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS
   for (const target of unmarked) {
     injectSubagentPrompt(
       target,
@@ -12108,7 +12121,8 @@ export async function guardSubagentPromptInjection(
       await collectSubagentExtraContext(
         target.prompt as string,
         namespace,
-        resolved.injection
+        resolved.injection,
+        prefetchDeadline
       ),
       {
         agentId: resolveSubagentAgentId(target),

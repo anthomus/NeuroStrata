@@ -9821,13 +9821,22 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
  * The daemon's Golden Rules block plus the governing memories of repo file
  * paths named in the prompt, for the launch guard.
  */
-async function collectSubagentExtraContext(prompt, namespace, injection) {
+async function collectSubagentExtraContext(prompt, namespace, injection, deadline) {
     const extraLines = [injection];
     const files = extractRepoFilePaths(prompt).slice(0, 5);
     const seenInPrompt = new Set();
     for (const fp of files) {
+        const left = deadline === undefined ? Infinity : deadline - Date.now();
+        if (left <= 0)
+            break;
         try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            const lookup = recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            const snippets = Number.isFinite(left)
+                ? await Promise.race([
+                    lookup,
+                    new Promise((done) => setTimeout(() => done([]), left).unref?.())
+                ])
+                : await lookup;
             extraLines.push(...snippets);
         }
         catch {
@@ -9836,6 +9845,10 @@ async function collectSubagentExtraContext(prompt, namespace, injection) {
     }
     return extraLines.join('\n');
 }
+// How long one launch may spend on the optional file memories of all its
+// prompts together: Hermes kills a guard hook after 5 s, and the Golden
+// Rules block alone is enough to launch.
+const SUBAGENT_PREFETCH_BUDGET_MS = 2000;
 export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
     const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
     if (resolved.promptInjectionState === 'rules_unread') {
@@ -10018,8 +10031,9 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
             };
         }
     }
+    const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS;
     for (const target of unmarked) {
-        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection), {
+        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection, prefetchDeadline), {
             agentId: resolveSubagentAgentId(target),
             codeMode: detectCodeMode(pluginCtx, config)
         });

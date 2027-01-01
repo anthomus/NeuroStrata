@@ -3387,7 +3387,8 @@ fn write_harness_files(
     // still leaves the new runner beside the old bundle.
     let replaceable = may_replace_plugin_file(project_root, &bundle, warnings);
     let mut write = |path: &Path, content: &str, label: &str| {
-        // Only a runner written now gets its mode. An unchanged one may be
+        // A new runner is created executable (0755); a replaced one keeps
+        // the mode it had. An unchanged one is not written at all: it may be
         // hard-linked to another file, so it is never chmodded (#1066).
         let write_file = if path == runner_path {
             write_runner_code

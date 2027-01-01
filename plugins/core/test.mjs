@@ -3249,6 +3249,34 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
+  // Hermes kills a guard hook after 5 s: slow file lookups for many goals
+  // must not hold back a launch whose Golden Rules block is ready.
+  it('PreToolUse delegate_task with slow file lookups still launches in time', async () => {
+    const { server, url } = await createMockDaemonServer({
+      fileLookupDelayMs: 700
+    })
+    try {
+      await start(url)
+      const files = 'src/a.rs src/b.rs src/c.rs src/d.rs src/e.rs'
+      const input = {
+        tasks: [{ goal: `first: ${files}` }, { goal: `second: ${files}` }]
+      }
+      const began = Date.now()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: input
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(Date.now() - began < 4000, `took ${Date.now() - began} ms`)
+      for (const task of out.hookSpecificOutput.updatedInput.tasks)
+        assert.ok(task.goal.includes('### Injected daemon context'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse delegate_task puts the block in a top-level goal', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
