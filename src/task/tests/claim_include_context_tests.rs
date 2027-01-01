@@ -133,6 +133,18 @@ async fn a_release_carries_the_reclaim_hint_and_other_updates_do_not() {
         json!(RECLAIM_HINT_BLOCKED),
         "{blocked}"
     );
+    assert!(RECLAIM_HINT_BLOCKED.contains("with a note"));
+    // Follow the hint: reopen with a note, then claim without context.
+    let reopened = update(
+        &store,
+        &id,
+        json!({ "status": "open", "note": "unblocked" }),
+    )
+    .await;
+    assert_eq!(reopened["status"], json!("open"), "{reopened}");
+    let again = claim(&store, &id, json!({ "include_context": false })).await;
+    assert_eq!(again["claimed"], json!(true), "{again}");
+    assert!(again.get("subagent_prompt_injection").is_none(), "{again}");
 }
 
 #[tokio::test]
