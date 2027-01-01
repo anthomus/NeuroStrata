@@ -10803,6 +10803,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     task_claim_with_delivery(args, store, &Default::default()).await
 }
 
+/// Added to the task_update reply that releases the caller's claim: a
+/// session that takes the task back soon still has its context, and
+/// `include_context: false` saves sending it again.
+pub(crate) const RECLAIM_HINT: &str = "To take this task back while this context still has its context, claim it with include_context: false.";
+
 pub async fn task_claim_with_delivery(
     args: Value,
     store: Arc<dyn VectorStore>,
@@ -10811,6 +10816,17 @@ pub async fn task_claim_with_delivery(
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
+    };
+    // As on task_create: false leaves out auto_retrieved_context and
+    // subagent_prompt_injection and skips building them.
+    let include_context = match args.get("include_context") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return format!(
+                "ERROR: neurostrata_task_claim.include_context must be a boolean, got {other}"
+            )
+        }
     };
     let namespace = match required_str(&args, "namespace") {
         Ok(v) => v,
@@ -11141,24 +11157,33 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery_for_principal(
-        &store,
-        &namespace,
-        &id,
-        &vector,
-        &task.payload,
-        reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-        &principal,
-    )
-    .await;
-    let (_public_ctx, public_prompt) =
-        build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload).await;
+    let (mut hits_json, subagent_prompt) = if include_context {
+        build_task_graph_context_with_delivery_for_principal(
+            &store,
+            &namespace,
+            &id,
+            &vector,
+            &task.payload,
+            reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+            &principal,
+        )
+        .await
+    } else {
+        (json!({}), String::new())
+    };
     {
+        // Without the context the stored block is kept as it was:
+        // task_list include_prompt_injection still gives it back.
+        if include_context {
+            let (_public_ctx, public_prompt) =
+                build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload)
+                    .await;
+            task_obj_mut(&mut task.payload).insert(
+                "subagent_prompt_injection".to_string(),
+                json!(public_prompt),
+            );
+        }
         let obj = task_obj_mut(&mut task.payload);
-        obj.insert(
-            "subagent_prompt_injection".to_string(),
-            json!(public_prompt),
-        );
         // The principal the claim is taken under: a later repeat of the
         // claim may sign a new folder for its session only as this principal.
         let record = claim_principal_record(
@@ -11468,7 +11493,11 @@ pub async fn task_claim_with_delivery(
             }
         }
     }
-    reply["auto_retrieved_context"] = ctx;
+    if include_context {
+        reply["auto_retrieved_context"] = ctx;
+    } else if let Some(obj) = reply.as_object_mut() {
+        obj.remove("subagent_prompt_injection");
+    }
     encode_task_reply(reply)
 }
 
@@ -12347,7 +12376,10 @@ pub async fn handle_task_update(
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
     }
-    encode(&json!({
+    let released = transition
+        .as_ref()
+        .is_some_and(|t| t["from"] == "in_progress" && (t["to"] == "open" || t["to"] == "blocked"));
+    let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
@@ -12359,7 +12391,11 @@ pub async fn handle_task_update(
         "graph_lookup_nudge": Value::Null,
         "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
-    }))
+    });
+    if released {
+        reply["reclaim_hint"] = json!(RECLAIM_HINT);
+    }
+    encode(&reply)
 }
 
 // ── tool: neurostrata_task_list ────────────────────────────────────────────
@@ -18364,6 +18400,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod claim_include_context_tests;
     mod context_widening_tests;
     mod delivery_hook_tests;
     mod notes_page_tests;

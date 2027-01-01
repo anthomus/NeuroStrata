@@ -517,7 +517,7 @@ pub fn evaluate_scoped(
                         )
                     } else {
                         format!(
-                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
+                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open); to take it back while this context still has its context, claim it with include_context: false.",
                             content, assignee
                         )
                     };
