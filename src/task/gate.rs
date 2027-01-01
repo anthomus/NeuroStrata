@@ -1,8 +1,10 @@
 //! The shared gate engine. One implementation serves the MCP
 //! `neurostrata_task_validate` tool, the CLI `task gate`, and the daemon's
 //! `POST /tasks/gate` route: every caller gets the same verdict, and all three
-//! stay metadata-only (a `list` scan -- no embedder, no judgment, no graph
-//! query), so the gate runs inside a `git push`.
+//! stay metadata-only (one listing -- no embedder, no judgment, no graph
+//! query), so the gate runs inside a `git push`. The CLI and the route list
+//! only the rows the engine reads ([`gate_rows`]); `task_validate` lists
+//! every row, because its shape check reads them all.
 //!
 //! Design: docs/design-task-subsystem.md sections 4 and 5.3.
 //!
@@ -911,7 +913,48 @@ pub fn self_test() -> SelfTestReport {
     self_test_with(&["done_without_extraction", "in_progress", "p0_open_over_24h"])
 }
 
-/// Runs the engine against a store: one `list`, no embedder, milliseconds.
+/// The memory types the gate reads only when a row names one of
+/// [`GATE_METADATA_KEYS`]: the ingested code and document graph and the
+/// guard's event log, which outnumber a project's tasks and rules many times
+/// over. The gate's checks look at task and rule rows by type and at any other
+/// row only through those keys, so leaving the rest out changes no violation
+/// and no verdict. Never add `task`, `rule` or `fact` here: `task_complete`'s
+/// reply also reads rule and fact rows from this listing.
+const GATE_SKIPPED_TYPES: &[&str] = &[
+    "code_ast",
+    "symbol",
+    "file",
+    "directory",
+    "doc_section",
+    "markdown",
+    "guard_event",
+    "guard_event_drop",
+    "guard_event_quarantine",
+];
+
+/// The metadata keys that bring a row of a skipped type back: a lesson's
+/// `extracted_from`, the stale advisory's `stale_after`, and the
+/// `supersedes` and `superseded_by` links a work's lineage follows. A gate
+/// check that reads a new metadata key on other rows must add it here.
+const GATE_METADATA_KEYS: &[&str] = &["extracted_from", "stale_after", "supersede"];
+
+/// The rows of `namespace` the gate and Lock 2 read: every row except those
+/// of [`GATE_SKIPPED_TYPES`] whose metadata text mentions none of
+/// [`GATE_METADATA_KEYS`]. The match is on text, so a few rows the checks
+/// don't need come along. One filtered listing, with the store's usual
+/// generation filters. Rows come in scan order; a row whose twin sits in
+/// another active generation can stand at a different position than in
+/// `list`, which can reorder advisories but not change them.
+pub(crate) async fn gate_rows(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    store
+        .list_excluding_types(namespace, GATE_SKIPPED_TYPES, GATE_METADATA_KEYS)
+        .await
+}
+
+/// Runs the engine against a store: one listing, no embedder.
 pub async fn run(store: &Arc<dyn VectorStore>, namespace: &str) -> Result<GateReport, String> {
     run_scoped(store, namespace, None).await
 }
@@ -921,8 +964,7 @@ pub async fn run_scoped(
     namespace: &str,
     scope: Option<&GateScope>,
 ) -> Result<GateReport, String> {
-    let memories = store
-        .list(namespace, None, None)
+    let memories = gate_rows(store, namespace)
         .await
         .map_err(|e| format!("could not list tasks in '{}': {}", namespace, e))?;
     Ok(evaluate_scoped(

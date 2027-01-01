@@ -664,6 +664,20 @@ async fn existing_ids(
         .map_err(|e| format!("Failed to list memories for id allocation: {}", e))
 }
 
+/// The ids a completion's follow-up tasks must not reuse. Only follow-ups
+/// need them, so a completion without follow-ups skips the whole-namespace
+/// read and gets an empty set.
+async fn follow_up_taken_ids(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    follow_ups: usize,
+) -> Result<HashSet<String>, String> {
+    if follow_ups == 0 {
+        return Ok(HashSet::new());
+    }
+    existing_ids(store, namespace).await
+}
+
 /// Mutable access to `metadata.task`, creating/coercing the object if a
 /// hand-edited row lost it.
 fn task_obj_mut(payload: &mut MemoryPayload) -> &mut Map<String, Value> {
@@ -13538,8 +13552,7 @@ pub async fn handle_task_complete(
     }
 
     let list_now = || async {
-        store
-            .list(&namespace, None, None)
+        gate::gate_rows(&store, &namespace)
             .await
             .map_err(|e| format!("Failed to list memories in '{}': {}", namespace, e))
     };
@@ -14330,7 +14343,7 @@ pub async fn handle_task_complete(
         .init(&namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let existing_ids_set = existing_ids(&store, &namespace).await?;
+    let existing_ids_set = follow_up_taken_ids(&store, &namespace, follow_up_specs.len()).await?;
     let key = ns_key(&namespace);
     let mut allocated: std::collections::HashSet<String> = existing_ids_set.clone();
     for spec in &follow_up_specs {
@@ -26383,6 +26396,261 @@ mod tests {
         assert!(!crate::server::is_zero_action_exempt_shell_payload(
             "edit", "git push"
         ));
+    }
+
+    /// The gate and Lock 2 read only the rows they use, and that changes no
+    /// report: a row of a skipped type still counts when it names a lesson, a
+    /// stale_after or a lineage link, and a plain one is left out.
+    #[tokio::test]
+    async fn gate_rows_keep_every_row_the_gate_reads() {
+        let store = store_with_namespace("MyProj").await;
+        let now = chrono::Utc::now().timestamp();
+        let put = |id: &'static str, memory_type: &'static str, metadata: Value| {
+            let store = store.clone();
+            async move {
+                let vector = StubEmbedder.embed(id).await.unwrap();
+                store
+                    .upsert(
+                        "MyProj",
+                        id,
+                        vector,
+                        MemoryPayload {
+                            content: format!("row {id}"),
+                            user_id: "kenton".to_string(),
+                            memory_type: memory_type.to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata,
+                        },
+                    )
+                    .await
+                    .expect("seed the row");
+            }
+        };
+        let done = |extra: Value| {
+            let mut meta = json!({ "task": { "status": "done", "created_at": now } });
+            if let (Some(m), Some(e)) = (meta.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            meta
+        };
+        // Lesson held by a document row.
+        put("t-lesson-doc", "task", done(json!({}))).await;
+        put(
+            "doc-lesson",
+            "doc_section",
+            json!({ "extracted_from": ["t-lesson-doc"] }),
+        )
+        .await;
+        // Lineage through a code row: the lesson names the oldest id.
+        put("t-new", "task", done(json!({ "supersedes": ["ast-mid"] }))).await;
+        put("ast-mid", "code_ast", json!({ "supersedes": ["t-orig"] })).await;
+        put("fact-orig", "fact", json!({ "extracted_from": ["t-orig"] })).await;
+        // No lesson anywhere: still blocks.
+        put("t-owes", "task", done(json!({}))).await;
+        // Stale advisory on an event row.
+        put(
+            "ev-stale",
+            "guard_event",
+            json!({ "stale_after": now - 3600 }),
+        )
+        .await;
+        // Plain bulk rows the gate never reads.
+        put("ev-plain", "guard_event", json!({ "action": "Bash" })).await;
+        put("ast-plain", "code_ast", json!({})).await;
+
+        let narrowed = gate::gate_rows(&store, "MyProj").await.unwrap();
+        let ids: Vec<&str> = narrowed.iter().map(|r| r.id.as_str()).collect();
+        for kept in [
+            "t-lesson-doc",
+            "doc-lesson",
+            "t-new",
+            "ast-mid",
+            "fact-orig",
+            "t-owes",
+            "ev-stale",
+        ] {
+            assert!(ids.contains(&kept), "{kept} missing from {ids:?}");
+        }
+        for skipped in ["ev-plain", "ast-plain"] {
+            assert!(
+                !ids.contains(&skipped),
+                "{skipped} should be left out: {ids:?}"
+            );
+        }
+
+        let full = store.list("MyProj", None, None).await.unwrap();
+        let expected = gate::evaluate(&full, now).validate_json();
+        assert_eq!(gate::evaluate(&narrowed, now).validate_json(), expected);
+        let run = gate::run_scoped(&store, "MyProj", None).await.unwrap();
+        assert_eq!(run.validate_json(), expected);
+        let owed: Vec<&str> = run
+            .violations
+            .iter()
+            .filter(|v| v.kind == "done_without_extraction")
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(owed, vec!["t-owes"], "{:?}", run.violations);
+        assert!(
+            run.stale.iter().any(|v| v.id == "ev-stale"),
+            "{:?}",
+            run.stale
+        );
+    }
+
+    /// A completion lists the namespace for follow-up ids only when it has
+    /// follow-ups.
+    #[tokio::test]
+    async fn follow_up_ids_are_read_only_for_follow_ups() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        assert!(
+            follow_up_taken_ids(&store, "MyProj", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(mock.list_calls(), 0, "no follow-ups, no listing");
+        follow_up_taken_ids(&store, "MyProj", 2).await.unwrap();
+        assert_eq!(mock.list_calls(), 1, "follow-ups read the taken ids once");
+    }
+
+    /// `task_complete` itself takes both narrowed reads (counted up to the
+    /// commit, which MockStore can't run): its Lock 2 listing
+    /// goes through `list_excluding_types`, and a whole-namespace listing for
+    /// follow-up ids happens only when the call has follow-ups.
+    #[tokio::test]
+    async fn task_complete_takes_the_narrowed_reads() {
+        use crate::guard::testkit::MockStore;
+
+        async fn plain_lists_of_one_completion(follow_ups: Value) -> (usize, usize) {
+            let mock = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            store.init("MyProj").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    "seed-rule",
+                    StubEmbedder.embed("always use podman").await.unwrap(),
+                    MemoryPayload {
+                        content: "always use podman".to_string(),
+                        user_id: "kenton".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({}),
+                    },
+                )
+                .await
+                .unwrap();
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let (lists_before, narrowed_before) =
+                (mock.list_calls(), mock.excluding_types_calls().len());
+            let err = handle_task_complete(
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "reason": "shipped",
+                        "memory": { "content": "the lesson of this work" },
+                        "follow_up_tasks": follow_ups }),
+                emb(),
+                store.clone(),
+                None,
+                quiet_bus(),
+            )
+            .await
+            .expect_err(
+                "MockStore has no action batch commit, so the run stops there, after every read before the commit",
+            );
+            assert!(
+                err.contains("action batch commit not supported"),
+                "the run must reach the commit: {err}"
+            );
+            let narrowed = mock.excluding_types_calls().len() - narrowed_before;
+            let all = mock.list_calls() - lists_before;
+            (all - narrowed, narrowed)
+        }
+
+        let (plain_without, narrowed_without) = plain_lists_of_one_completion(json!([])).await;
+        let (plain_with, narrowed_with) =
+            plain_lists_of_one_completion(json!([{ "title": "the next step" }])).await;
+        assert!(
+            narrowed_without >= 1,
+            "Lock 2 must read the narrowed listing"
+        );
+        assert_eq!(narrowed_with, narrowed_without);
+        assert_eq!(
+            plain_with,
+            plain_without + 1,
+            "only a completion with follow-ups lists the namespace for their ids"
+        );
+    }
+
+    /// The push gate asks the store for the narrowed listing, never the whole
+    /// namespace, and never skips the rows its checks or replies read by type.
+    #[tokio::test]
+    async fn the_push_gate_asks_for_the_narrowed_listing() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        gate::run_scoped(&store, "MyProj", None).await.unwrap();
+        let calls = mock.excluding_types_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            mock.list_calls(),
+            1,
+            "no whole-namespace listing besides it"
+        );
+        let skipped = &calls[0];
+        for bulk in ["code_ast", "doc_section", "guard_event"] {
+            assert!(skipped.iter().any(|t| t == bulk), "{skipped:?}");
+        }
+        for read in ["task", "rule", "fact"] {
+            assert!(!skipped.iter().any(|t| t == read), "{skipped:?}");
+        }
+    }
+
+    /// Lock 2 finds a lesson held only by a row of a skipped type, through
+    /// the narrowed listing `task_complete` reads.
+    #[tokio::test]
+    async fn task_complete_accepts_a_lesson_held_by_a_document_row() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let vector = StubEmbedder.embed("doc lesson").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "doc-lesson",
+                vector,
+                MemoryPayload {
+                    content: "the lesson, written in a document".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "doc_section".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [id.clone()] }),
+                },
+            )
+            .await
+            .expect("seed the lesson");
+
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "reason": "shipped" }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the document row's lesson satisfies Lock 2");
+        let done: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(done["task"]["status"], "done", "{reply}");
     }
 
     #[tokio::test]
