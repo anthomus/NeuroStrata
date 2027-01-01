@@ -407,7 +407,9 @@ async fn a_fresh_claim_with_one_older_note_says_note_not_notes() {
     let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
     assert_eq!(
         reply["task"]["older_notes"],
-        json!("1 older note: read it with neurostrata_task_get, notes_before: 1 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."),
+        json!(
+            "1 older note: read it with neurostrata_task_get, notes_before: 1 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."
+        ),
         "{reply}"
     );
 }
