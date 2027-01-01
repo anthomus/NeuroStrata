@@ -1536,8 +1536,7 @@ mod tests {
         }
     }
 
-    /// The texts say a claim goes stale "over 60 minutes since its holder was
-    /// last seen": over STALE_AFTER_SECS since `seen_at`. Only some holder
+    /// A claim goes stale over STALE_AFTER_SECS since `seen_at`. Only some holder
     /// calls renew `seen_at`, and an ordinary refresh of a valid stamp only
     /// once it is SEEN_AT_REFRESH_SECS old (a future stamp is repaired at once),
     /// so the texts name no calls and point to the documented list.
