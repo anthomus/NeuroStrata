@@ -517,7 +517,7 @@ pub fn evaluate_scoped(
                         )
                     } else {
                         format!(
-                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
+                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open); to take it back while this context still has its context, claim it with include_context: false.",
                             content, assignee
                         )
                     };
@@ -1808,6 +1808,14 @@ mod tests {
         assert_eq!(report.violations.len(), 1);
         assert_eq!(report.violations[0].kind, "in_progress");
         assert_eq!(report.counts.in_progress, 1);
+        // The release advice names the cheap way back (neurostrata-7o0r).
+        assert!(
+            report.violations[0]
+                .detail
+                .contains("include_context: false"),
+            "{}",
+            report.violations[0].detail
+        );
     }
 
     #[test]
