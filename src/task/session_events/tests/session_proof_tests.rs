@@ -2826,3 +2826,50 @@ async fn a_revive_does_not_recreate_a_removed_worktree() {
         session_file(f.repo.path())
     );
 }
+
+/// A repeated start for a claim recorded in another worktree: the first send
+/// moved it and stopped, and the start sent again signs the new session in
+/// its start folder, so its end from there is accepted. The task row is not
+/// written again.
+#[tokio::test]
+async fn a_repeated_start_signs_the_start_folder_for_a_claim_in_another_worktree() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    seed(&f.store, "t-wt", ("ses-a", None), &wt, NOW).await;
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+    let mut did = Outcome::default();
+    hand_over_session(
+        &f.store,
+        NS,
+        f.repo.path(),
+        "ses-a",
+        "ses-c",
+        "clear",
+        "admin",
+        NOW + 2,
+        &mut did,
+    )
+    .await;
+    assert_eq!(claim_of(&f.store, "t-wt").await.holder.session_id, "ses-c");
+    assert!(!super::super::session_evidenced_in_root(
+        f.repo.path(),
+        NS,
+        "ses-c"
+    ));
+    let moved = task_of(&f.store, "t-wt").await;
+
+    let mut start = event("start", "ses-c", &f.root());
+    start["replaces"] = json!("ses-a");
+    let reply = send(&f, "admin", start, NOW + 4).await;
+    assert_eq!(reply["did"], json!([]), "{reply}");
+    assert_eq!(task_of(&f.store, "t-wt").await, moved, "not written again");
+    assert!(super::super::session_evidenced_in_root(
+        f.repo.path(),
+        NS,
+        "ses-c"
+    ));
+    let end = SessionEvent::from_json(&event("end", "ses-c", &f.root()));
+    let reply = handle_session_event_at(end, f.store.clone(), "anonymous", NOW + 9).await;
+    assert_eq!(reply["skipped"], json!(null), "{reply}");
+    assert!(claim_of(&f.store, "t-wt").await.ended.is_some());
+}
