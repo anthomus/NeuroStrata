@@ -223,7 +223,7 @@ async fn a_claim_again_after_release_is_smaller_by_the_context() {
             .iter()
             .map(|(k, v)| (k.clone(), v.to_string().len()))
             .collect();
-        fields.sort_by(|a, b| b.1.cmp(&a.1));
+        fields.sort_by_key(|a| std::cmp::Reverse(a.1));
         println!(
             "claim reply {label}: total={} {:?}",
             reply.to_string().len(),
