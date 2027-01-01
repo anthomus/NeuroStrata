@@ -2668,17 +2668,31 @@ fn leave_out_delivered_rulings(
 
 /// Sent in place of `auto_retrieved_context` and `subagent_prompt_injection`
 /// when this context already got them for the task.
-const CONTEXT_ALREADY_DELIVERED_NOTE: &str = "auto_retrieved_context and subagent_prompt_injection were sent with this task's earlier claim in this context; claim with stateless: true to get them again.";
+const CONTEXT_ALREADY_DELIVERED_NOTE: &str = "auto_retrieved_context and subagent_prompt_injection are unchanged since this task's earlier claim in this context and were left out. For the subagent block again, call neurostrata_task_list with id and query set to this task's id, status in_progress, include_prompt_injection: true.";
 
 /// Sent beside `task_decisions_already_delivered`.
 const DECISIONS_ALREADY_DELIVERED_NOTE: &str =
     "Sent earlier in this context; read one again with neurostrata_get_memory.";
 
-/// The ledger key a claim reply records when it carries the task's context
-/// (`auto_retrieved_context` and `subagent_prompt_injection`), so a later
-/// claim of the task in the same context can leave both out.
-fn claim_context_key(task_id: &str) -> String {
-    crate::context::delivered::delivery_key(&format!("claim-context:{task_id}"), task_id)
+/// The ledger key a claim reply records when it carries the task's context,
+/// keyed on its `subagent_prompt_injection` (the goal, the Golden Rules whole
+/// and the related-memory lines), so a later claim of the task in the same
+/// context can leave both out only while that block is unchanged. The `@`
+/// and `/` keep it out of the memory-id space (`[A-Za-z0-9._:-]`).
+fn claim_context_key(task_id: &str, block: &str) -> String {
+    crate::context::delivered::delivery_key(&format!("@claim-context/{task_id}"), block)
+}
+
+/// Whether the claim's context was built from a failed or cut read: the
+/// Golden Rules read failed, the graph expansion failed, rules were omitted
+/// for budget, or the related memories could not be loaded or checked. Such
+/// a context is never recorded as delivered, so a healthy claim sends it.
+fn claim_context_degraded(context: &Value, block: &str) -> bool {
+    context.get("golden_rules_read_failure").is_some()
+        || context.get("golden_rules_omitted").is_some()
+        || !context["expansion_error"].is_null()
+        || block.contains(TASK_BLOCK_SEARCH_FAILED_LINE.trim())
+        || block.contains(TASK_BLOCK_UNCHECKED_LINE.trim())
 }
 
 /// Leaves out of a claim reply each task decision the context already holds,
@@ -2687,6 +2701,7 @@ fn claim_context_key(task_id: &str) -> String {
 /// its id and content, so an edited one is sent again.
 fn leave_out_delivered_decisions(
     reply: &mut Value,
+    task_id: &str,
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
 ) -> Vec<String> {
@@ -2697,7 +2712,12 @@ fn leave_out_delivered_decisions(
     let items: Vec<DeliveryItem> = decisions
         .iter()
         .map(|d| DeliveryItem {
-            id: format!("decision:{}", d["id"].as_str().unwrap_or_default()),
+            // Per task, and outside the memory-id space: a decision tied to
+            // two tasks still comes with the other task's first claim.
+            id: format!(
+                "@decision/{task_id}/{}",
+                d["id"].as_str().unwrap_or_default()
+            ),
             content: d["content"].as_str().unwrap_or_default().to_string(),
         })
         .collect();
@@ -2754,17 +2774,19 @@ fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 6]) {
 /// request the caller already gave up on), the omitted rulings are put back
 /// whole, because the new context never got them, and `false` is returned.
 /// Otherwise the reply keeps the omissions the ledger now holds.
-/// With `decisions`, the task decisions follow the same rule (a claim reply).
+/// With a task id, that task's decisions follow the same rule (a claim reply).
 fn leave_out_and_record_rulings(
     reply: &mut Value,
     delivered: &crate::context::delivered::DeliveredLedger,
     rc: &crate::context::delivered::ReplyContext,
-    decisions: bool,
+    decisions_of: Option<&str>,
 ) -> bool {
     let before = ruling_sections(reply);
     let mut keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
-    if decisions {
-        keys.extend(leave_out_delivered_decisions(reply, delivered, &rc.scope));
+    if let Some(task_id) = decisions_of {
+        keys.extend(leave_out_delivered_decisions(
+            reply, task_id, delivered, &rc.scope,
+        ));
     }
     #[cfg(test)]
     if let Some(hook) = take_task_delivery_before_record_hook() {
@@ -11175,7 +11197,7 @@ pub async fn task_claim_with_delivery(
             if let Some(rc) = reply_scope.as_ref() {
                 let _turn = delivered.reply_turn();
                 if delivered.epoch(&rc.scope) == rc.epoch {
-                    leave_out_and_record_rulings(&mut body, delivered, rc, true);
+                    leave_out_and_record_rulings(&mut body, delivered, rc, Some(&id));
                 }
             }
             return encode_task_reply(body);
@@ -11342,6 +11364,9 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
+    // Read before planning rewrites the context.
+    let context_key = claim_context_key(&id, &subagent_prompt);
+    let context_degraded = claim_context_degraded(&hits_json, &subagent_prompt);
     // A fresh claim is the crash-recovery read: the handoff whole, the latest
     // notes, and one line on reading older ones in pages with task_get.
     let mut reply = json!({
@@ -11390,25 +11415,30 @@ pub async fn task_claim_with_delivery(
     // context, so a stale reply sends them whole instead of naming them
     // already delivered. Kept so a refused record below can put them back.
     let rulings_before = ruling_sections(&reply);
-    // This context already got the task's context from an earlier claim (a
-    // repeat after its own release, say): the reply leaves it out, so none of
-    // its memory keys are recorded, only what the reply still sends.
+    // This context already got this very context from an earlier claim of
+    // the task (a claim again after its own release, say): the same block
+    // was recorded, the plan found no memory or Golden Rule it still lacks,
+    // the read was whole and short rows were asked for. The reply then
+    // leaves the context out.
     let mut context_held = !stale_epoch
+        && !full_rows
+        && !context_degraded
+        && keys.as_ref().is_some_and(Vec::is_empty)
         && reply_scope
             .as_ref()
-            .is_some_and(|rc| delivered.is_delivered(&rc.scope, &claim_context_key(&id)));
+            .is_some_and(|rc| delivered.is_delivered(&rc.scope, &context_key));
     if !stale_epoch {
         if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
-            if context_held {
-                keys.clear();
-            } else {
-                keys.push(claim_context_key(&id));
+            // Recorded on the short reply too, so a replayed request id keeps
+            // the receipt it is judged against.
+            if !context_degraded {
+                keys.push(context_key.clone());
             }
             keys.extend(leave_out_delivered_rulings(
                 &mut reply, delivered, &rc.scope,
             ));
             keys.extend(leave_out_delivered_decisions(
-                &mut reply, delivered, &rc.scope,
+                &mut reply, &id, delivered, &rc.scope,
             ));
         }
     }
@@ -12588,7 +12618,7 @@ pub async fn task_get_with_delivery(
     // there: the rulings are sent whole and not recorded.
     if !stale_epoch {
         if let Some(rc) = reply_scope.as_ref() {
-            leave_out_and_record_rulings(&mut reply, delivered, rc, false);
+            leave_out_and_record_rulings(&mut reply, delivered, rc, None);
         }
     }
     encode(&reply)
