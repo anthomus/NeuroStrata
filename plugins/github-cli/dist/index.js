@@ -7230,13 +7230,12 @@ export function isSubagentEvent(event) {
     return !!(asString(event.subagent_type) ?? asString(event.subagentType));
 }
 /** The id a subagent's record goes under: its own, or else that of the call
- *  that launched it. */
+ *  that launched it. Muse Code's `subagent_id` names a kind of agent, which
+ *  several agents share, so it is no id here. */
 function hookAgentId(event) {
     return [
         event.agent_id,
         event.agentId,
-        event.subagent_id,
-        event.subagentId,
         event.parent_tool_use_id,
         event.parentToolUseId
     ]
@@ -7766,6 +7765,8 @@ export const RULES_FROM_DAEMON = true;
 /** The daemon refuses a golden_rules call with more ids than this in
  *  `forget_request` or in `settled`. */
 const GOLDEN_RULES_MAX_CONTROL_IDS = 64;
+/** The daemon refuses a golden_rules call with more ids than this in `skip`. */
+const GOLDEN_RULES_MAX_SKIP = 1024;
 const GOLDEN_RULES_FAILED = 'Golden Rules could not be loaded';
 const GOLDEN_RULES_FAILED_LINE = `${GOLDEN_RULES_FAILED}; they will be sent when NeuroStrata answers.`;
 const GOLDEN_RULES_STALE_LINE = 'NeuroStrata is not answering; these rules may be out of date.';
@@ -7852,9 +7853,10 @@ export async function fetchGoldenRules(opts) {
                 : { stateless: true }),
             ...(whole ? {} : { reports_resets: true }),
             ...(list ? { whole_list: true } : {}),
-            // The daemon refuses this combination.
+            // The daemon refuses this combination, and more ids than its
+            // limit: the oldest go, so those skipped last stay left out.
             ...(opts.skip?.length && (tracked || !list)
-                ? { skip: [...opts.skip] }
+                ? { skip: opts.skip.slice(-GOLDEN_RULES_MAX_SKIP) }
                 : {}),
             ...(!list && opts.maxBytes !== undefined
                 ? {
@@ -8279,11 +8281,13 @@ export async function rulesForHook(opts) {
     const text = !(room >= 1 || opts.brief)
         ? ''
         : await (all ? chooseAll() : choose()).catch(() => render(failed, hardRoom) ?? later);
-    if (contextEmptied)
+    // Without a session the daemon keeps no record to forget.
+    if (contextEmptied && sessionId)
         queueGiveBacks(key, [FORGET_ALL_MARKER]);
     await confirmAfterWrite({}, async () => {
         const owed = failedGiveBacks.get(key);
-        if (!owed || mcpClient?.hangs)
+        // Kept for the session's next call when nothing could send them now.
+        if (!owed || !mcpClient || mcpClient.hangs)
             return;
         failedGiveBacks.delete(key);
         await giveBackRequests(namespace, session, owed);
