@@ -11796,7 +11796,8 @@ pub async fn handle_task_update(
             .map(|c| {
                 (
                     c.holder.session_id.trim().to_string(),
-                    view["assignee"].clone(),
+                    // The name task_get's claim view shows.
+                    json!(claim::legacy_view_of(row).assignee),
                 )
             })
     };
