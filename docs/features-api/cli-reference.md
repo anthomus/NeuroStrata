@@ -342,7 +342,7 @@ Rule targets are stored as `ns::path`, without an ingest generation, so a rule s
 
 ### `bus-metrics`
 
-Queries the Thalamic Bus event dispatcher counters (`published`, `delivered`, `dropped`, `queue_depth`) over HTTP.
+Queries the Thalamic Bus event dispatcher counters (`published`, `delivered`, `dropped`, `queue_depth`) over HTTP. The same body as `POST /bus/metrics`, including the `send_once` counters (`rows_sent`, `rows_held`) described in the [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp bus-metrics
