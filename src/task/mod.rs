@@ -13806,9 +13806,10 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Path 3: inline memory extraction. What the agent passes is written as
-    // sent, through the add_memory pipeline and its dedup. On a task that
-    // already has an extraction, a memory with no text is ignored as before.
+    // Path 3: inline memory extraction. What the agent passes goes through the
+    // add_memory pipeline: it is written as sent, or, when dedup finds a
+    // duplicate, that memory is linked instead. On a task that already has an
+    // extraction, a memory with no text is ignored as before.
     let passed_text = memory
         .as_ref()
         .and_then(|m| m.get("content"))
