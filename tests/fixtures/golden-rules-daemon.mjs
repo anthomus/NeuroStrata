@@ -34,6 +34,15 @@ export function wholeListReply(rules, extra = {}) {
   }
 }
 
+/** The daemon's result for a `tools/call` other than a session report: a reply
+ *  that says `ok: false` is marked as an error. */
+export function toolCallResult(body) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(body) }],
+    ...(body.ok === false ? { isError: true } : {})
+  }
+}
+
 /** The daemon takes only POST on its MCP address. */
 export function refusedGet(req, res) {
   if (req.method === 'POST') return false
@@ -140,9 +149,7 @@ export async function startRulesDaemon(rules) {
               result:
                 rpc.method === 'tools/list'
                   ? { tools: [] }
-                  : {
-                      content: [{ type: 'text', text: JSON.stringify(body) }]
-                    }
+                  : toolCallResult(body)
             }
       )
       const send = () => {
@@ -892,7 +899,9 @@ export function hookRunnerHost({
           name === 'neurostrata_context_plan'
             ? state.answer(args)
             : name === 'neurostrata_guard_validate'
-              ? (state.guard ?? { verdict: { bucket: 'Pass' } })
+              ? (state.guard ?? {
+                  verdict: { bucket: 'SandboxPassHighFidelity' }
+                })
               : name === 'neurostrata_task_list'
                 ? (state.listing ?? { tasks: [] })
                 : { tasks: [] }
@@ -907,9 +916,7 @@ export function hookRunnerHost({
               : {
                   jsonrpc: '2.0',
                   id: rpc.id,
-                  result: {
-                    content: [{ type: 'text', text: JSON.stringify(body) }]
-                  }
+                  result: toolCallResult(body)
                 }
           )
         )

@@ -125,7 +125,7 @@ async fn an_open_old_window_gets_corrected_added_and_retired_rules() {
 /// another harness's wiring alone.
 #[tokio::test]
 async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
-    use crate::task::harness_plugins::{auto_install_detected_plugins, ConfigNamespace};
+    use crate::task::harness_plugins::{ConfigNamespace, auto_install_detected_plugins};
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let _home = crate::rebac::tests::HomeGuard::empty();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -181,10 +181,12 @@ async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
     let wired = hooks();
     let entries = wired["hooks"]["postToolUse"].as_array();
     assert_eq!(entries.map(Vec::len), Some(1), "{wired}");
-    assert!(wired["hooks"]["preToolUse"]
-        .as_array()
-        .unwrap()
-        .contains(&own));
+    assert!(
+        wired["hooks"]["preToolUse"]
+            .as_array()
+            .unwrap()
+            .contains(&own)
+    );
     assert_eq!(
         wired["hooks"]["sessionStart"], old["hooks"]["sessionStart"],
         "{wired}"
@@ -198,7 +200,7 @@ async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
 #[test]
 fn a_refresh_wires_the_missing_hooks_of_other_old_installations() {
     use crate::task::harness_plugins::{
-        auto_install_detected_plugins, refresh_installed_plugin_files, ConfigNamespace,
+        ConfigNamespace, auto_install_detected_plugins, refresh_installed_plugin_files,
     };
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let _home = crate::rebac::tests::HomeGuard::empty();

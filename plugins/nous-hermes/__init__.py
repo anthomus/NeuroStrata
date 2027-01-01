@@ -37,9 +37,9 @@ _HOOK_SPECS = [
 _MAX_SESSIONS = 1000
 
 
-def _remember(sessions: dict[str, str], session_id: str, folder: str) -> None:
+def _remember(sessions: dict[Any, Any], session_id: Any, value: Any) -> None:
     sessions.pop(session_id, None)
-    sessions[session_id] = folder
+    sessions[session_id] = value
     while len(sessions) > _MAX_SESSIONS:
         del sessions[next(iter(sessions))]
 
@@ -92,12 +92,21 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
     if callable(getter):
         try:
             return bool(getter("strictMode", False))
-        except Exception:
-            return False
+        except Exception as e:
+            # ctx.config may still set it, so a failed read falls through.
+            strict = _context_strict_mode(ctx)
+            state = "on, from ctx.config" if strict else "off"
+            print(
+                f"[neurostrata] could not read strictMode ({e}); strict mode is {state}",
+                file=sys.stderr,
+            )
+            return strict
+    return _context_strict_mode(ctx)
+
+
+def _context_strict_mode(ctx: Any) -> bool:
     cfg = getattr(ctx, "config", None)
-    if isinstance(cfg, dict):
-        return bool(cfg.get("strictMode", False))
-    return False
+    return bool(cfg.get("strictMode", False)) if isinstance(cfg, dict) else False
 
 
 def _namespace(project_root: str) -> str | None:
@@ -237,7 +246,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             if session_id and hook_name in _FOLDER_HOOKS:
                 _remember(started, session_id, project_root)
             if hook_name == "on_session_start":
-                held[session_id] = (project_root, "")
+                _remember(held, session_id, (project_root, ""))
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
                 started.pop(session_id or "", None)
@@ -249,7 +258,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             )
             if not result.get("ok"):
                 if start is not None:
-                    held[session_id] = start
+                    _remember(held, session_id, start)
                 if resumed:
                     started.pop(session_id, None)
                 err = result.get("error") or {}
@@ -268,12 +277,14 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                     return _block(reason)
                 return _allow(_warn(reason))
 
-            # Without strict mode the bridge allows what the guard denied.
+            # Advisory mode: the bridge allows a guard deny and says why.
             warning = bridge_result.get("warning")
-            extra: dict[str, Any] = _warn(str(warning)) if warning else {}
+            extra: dict[str, Any] = (
+                _warn(warning) if isinstance(warning, str) and warning else {}
+            )
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
                 if hook_name == "on_session_start":
-                    held[session_id] = (project_root, bridge_result["context"])
+                    _remember(held, session_id, (project_root, bridge_result["context"]))
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]
             if isinstance(bridge_result.get("modifiedArgs"), dict):
@@ -288,6 +299,8 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     for hook_name, op, bridge_hook, is_guard in _HOOK_SPECS:
         try:
             register_hook(hook_name, make_handler(hook_name, op, bridge_hook, is_guard))
-        except Exception:
-            # Fail-soft: a single bad hook registration must not crash plugin load.
-            continue
+        except Exception as exc:
+            print(
+                f"[neurostrata] failed to register hook '{hook_name}': {exc}",
+                file=sys.stderr,
+            )

@@ -102,6 +102,8 @@ File-touch recall sends the daemon absolute paths in `files`. A relative tool pa
 
 `neurostrata-nb9q`: subagent graph-first injection is agent- and harness-aware: read-only subagents (`reviewer`, `checker`, `checker-free`, `explore`) receive a skip note instead of directives to call MCP tools they do not have, and Code Mode harnesses reference `execute` with `tools.neurostrata.*`. Intent extraction from `read`/`grep`/`glob`/shell tool output is suppressed, because `TODO:`/`defer` in stdout or source comments is not a task obligation; user and assistant turns still nudge.
 
+Core refuses a subagent launch it cannot give the Golden Rules block (in Hermes, only in strict mode; without it the call goes ahead with a warning). Most subagent tools carry the child's prompt as `prompt`. Hermes's `delegate_task` carries it as `goal`, once per `tasks` entry (or at the top level in its older shape): core sends each goal through the same check: a goal without the block gets it at its start, and a goal that carries the subagent heading but not the current block is refused, as a prompt would be. The Hermes bridge returns the changed arguments as `modifiedArgs`, and the shim passes them to Hermes as a `modify` action. A `delegate_task` call whose `action` is `list`, `steer`, `stop` or `continue` starts no subagent and needs no block, unless it also carries a task, a goal or a prompt. A Hermes subagent gets the Golden Rules twice at its start, in its goal and from its own first prompt hook: Hermes does not tell the plugin which session the child runs as, and a child on another delegation backend runs no hook of ours, so the goal keeps its copy.
+
 ## Generational Context Graph L1 Working-Set Garbage Collector (`neurostrata-zji8`)
 
 `@neurostrata/plugin-core` implements an $O(1)$ per-turn Generational Context Graph L1 Working-Set Garbage Collector (`WORKING_SET_MAX_FRAME_BYTES = 4096` UTF-8 bytes) backed by `.NeuroStrata/active_session.json#working_set` for the root session (and `#child_working_sets[<session id>]` for subagent sessions), `WORKING_SET_SCHEMA_VERSION = 1`. The working-set engine bounds its own injected context and repeated recall blocks through four tiers (`Immortal`, `PinnedRoot`, `YoungGen`, `EvictedStub`) whose eviction precedence (`evaluateWorkingSetEviction`) is formally verified across 2,560 truth-table parity rows in `src/formal_kernel.rs::evaluate_working_set_eviction` and `proofs/NeuroStrata/WorkingSetGc.lean`. Tool results are not part of that bound: every read/search result reaches the agent whole, exact repeats included.
@@ -206,5 +208,9 @@ To add a new harness adapter:
 4. Ensure `resolveProjectRoot` and `discoverProjectNamespace` are wired into the harness's project-root discovery
 
 The adapter must not hardcode the project name or namespace; both are discovered at runtime from the workspace filesystem.
+
+## Fail-Closed Guard Verdict Parsing
+
+`parseGuardValidate` in `plugins/core/index.ts` uses an explicit pass-bucket whitelist: only `SandboxPassHighFidelity`, `SandboxPassLowFidelity`, and the documented non-shell `ApprovedFailOpen` verdict return `verdict: 'pass'`. `Unknown`, missing, empty, non-string, reject, and any unrecognized bucket return `verdict: 'reject'`. All plugin adapter test fixtures use real `ValidateVerdict` bucket names (`SandboxPassHighFidelity`).
 
 <!-- PR #733: plugins/core session-event report errors are now logged instead of swallowed. -->
