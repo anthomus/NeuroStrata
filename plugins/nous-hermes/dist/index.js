@@ -3453,9 +3453,13 @@ export function parseGuardValidate(text) {
     const rule_ids = Array.isArray(body.rule_ids_triggered)
         ? body.rule_ids_triggered.map((id) => String(id))
         : [];
-    const rejecting = bucket === 'DeterministicReject' || bucket === 'SandboxReject';
+    const passBuckets = new Set([
+        'SandboxPassHighFidelity',
+        'SandboxPassLowFidelity',
+        'ApprovedFailOpen'
+    ]);
     return {
-        verdict: rejecting ? 'reject' : 'pass',
+        verdict: passBuckets.has(bucket) ? 'pass' : 'reject',
         bucket,
         reasons,
         constraints,
@@ -11655,7 +11659,7 @@ export async function runBridge(input) {
     const payload = hermesAsRecord(input.payload);
     const cfg = hermesAsRecord(input.config);
     const projectRoot = input.projectRoot;
-    const strictMode = cfg.strictMode !== false;
+    const strictMode = cfg.strictMode === true;
     const sessionId = hermesAsString(input.sessionId) ??
         hermesAsString(payload.session_id) ??
         hermesAsString(payload.sessionId);
