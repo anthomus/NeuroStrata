@@ -11,7 +11,7 @@ mod subagents;
 mod whole_list;
 
 use super::*;
-use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope, delivery_key};
 use crate::task::{golden_rule_entry, golden_rule_hook_key, golden_rule_meta_key};
 use crate::traits::{MemoryPayload, SearchResult, VectorStore};
 use serde_json::json;

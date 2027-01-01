@@ -79,7 +79,9 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ verdict: { bucket: 'Pass' } })
+            text: JSON.stringify({
+              verdict: { bucket: 'SandboxPassHighFidelity' }
+            })
           }
         ]
       })
@@ -97,8 +99,10 @@ describe('OpenClaw Plugin', () => {
   it('resolveConfig', () => assert.ok(resolveConfig({})))
   it('parseGuardValidate', () =>
     assert.strictEqual(
-      parseGuardValidate('{ "verdict": { "bucket": "Pass" } }').bucket,
-      'Pass'
+      parseGuardValidate(
+        '{ "verdict": { "bucket": "SandboxPassHighFidelity" } }'
+      ).bucket,
+      'SandboxPassHighFidelity'
     ))
   it('detectTaskIntentsLocal', () => {
     const signals = detectTaskIntentsLocal('TODO: fix this bug')
@@ -302,7 +306,7 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
                 type: 'text',
                 text: JSON.stringify({
                   verdict: {
-                    bucket: 'DeterministicAccept',
+                    bucket: 'SandboxPassHighFidelity',
                     reasons: [],
                     constraints: []
                   }
@@ -395,7 +399,7 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
                     ? { files }
                     : {
                         verdict: {
-                          bucket: 'DeterministicAccept',
+                          bucket: 'SandboxPassHighFidelity',
                           reasons: [],
                           constraints: []
                         }
@@ -836,7 +840,7 @@ test('790: OpenClaw file guards use the host session id over a caller-supplied o
               type: 'text',
               text: JSON.stringify({
                 verdict: {
-                  bucket: 'DeterministicAccept',
+                  bucket: 'SandboxPassHighFidelity',
                   reasons: [],
                   constraints: []
                 }

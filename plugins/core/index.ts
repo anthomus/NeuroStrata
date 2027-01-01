@@ -3451,6 +3451,16 @@ function mcpErrorKind(err: unknown): McpErrorKind | undefined {
   return (err as { kind?: McpErrorKind } | null | undefined)?.kind
 }
 
+/** The JSON body of a reply the daemon marked as an error; empty without one. */
+function failedReplyBody(err: unknown): Record<string, unknown> {
+  const { replyText } = asRecord(err)
+  try {
+    return typeof replyText === 'string' ? asRecord(JSON.parse(replyText)) : {}
+  } catch {
+    return {}
+  }
+}
+
 /** How long a session's start may wait for a daemon that its host is starting:
  *  2 to 2.5 s where measured. A project whose daemon never starts pays this at
  *  every session start. */
@@ -3746,7 +3756,10 @@ export class NeuroStrataMCPClient {
     }
     if ((response.result as McpToolResult).isError) {
       this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(text)
-      throw mcpError('tool_failed', new Error(`${name} failed: ${text}`))
+      throw Object.assign(
+        mcpError('tool_failed', new Error(`${name} failed: ${text}`)),
+        { replyText: text }
+      )
     }
     this.pendingDaemonAdvisory = null
     return text
@@ -4211,10 +4224,13 @@ export function parseGuardValidate(text: string): GuardValidateResult {
   const rule_ids = Array.isArray(body.rule_ids_triggered)
     ? body.rule_ids_triggered.map((id) => String(id))
     : []
-  const rejecting =
-    bucket === 'DeterministicReject' || bucket === 'SandboxReject'
+  const passBuckets = new Set([
+    'SandboxPassHighFidelity',
+    'SandboxPassLowFidelity',
+    'ApprovedFailOpen'
+  ])
   return {
-    verdict: rejecting ? 'reject' : 'pass',
+    verdict: passBuckets.has(bucket) ? 'pass' : 'reject',
     bucket,
     reasons,
     constraints,
@@ -8585,13 +8601,12 @@ export function isSubagentEvent(event: any): boolean {
 }
 
 /** The id a subagent's record goes under: its own, or else that of the call
- *  that launched it. */
+ *  that launched it. Muse Code's `subagent_id` names a kind of agent, which
+ *  several agents share, so it is no id here. */
 function hookAgentId(event: Record<string, unknown>): string | undefined {
   return [
     event.agent_id,
     event.agentId,
-    event.subagent_id,
-    event.subagentId,
     event.parent_tool_use_id,
     event.parentToolUseId
   ]
@@ -8750,16 +8765,35 @@ function memoriesForFileText(
   namespace: string,
   path: string,
   maxChars = PREFETCH_MAX_CHARS,
-  projectRoot?: string
+  projectRoot?: string,
+  timeoutMs?: number
 ): Promise<string> {
   if (!mcpClient) return Promise.reject(new Error('no MCP client'))
-  return mcpClient.callTool('neurostrata_memories_for_file', {
-    namespace,
-    path,
-    limit: 5,
-    max_chars: maxChars,
-    ...(projectRoot ? { project_root: projectRoot } : {})
-  })
+  // An optional lookup past its time is aborted, not timed out: an abort
+  // does not mark the daemon as hanging for the calls that follow.
+  const controller = timeoutMs === undefined ? undefined : new AbortController()
+  const timer =
+    controller &&
+    setTimeout(
+      () => controller.abort(new Error('lookup budget spent')),
+      timeoutMs
+    )
+  timer?.unref?.()
+  return mcpClient
+    .callTool(
+      'neurostrata_memories_for_file',
+      {
+        namespace,
+        path,
+        limit: 5,
+        max_chars: maxChars,
+        ...(projectRoot ? { project_root: projectRoot } : {})
+      },
+      undefined,
+      false,
+      controller
+    )
+    .finally(() => clearTimeout(timer))
 }
 
 /** Whether OpenCode's event stream reports this plugin's session
@@ -9248,6 +9282,8 @@ export const RULES_FROM_DAEMON = true
 /** The daemon refuses a golden_rules call with more ids than this in
  *  `forget_request` or in `settled`. */
 const GOLDEN_RULES_MAX_CONTROL_IDS = 64
+/** The daemon refuses a golden_rules call with more ids than this in `skip`. */
+const GOLDEN_RULES_MAX_SKIP = 1024
 const GOLDEN_RULES_FAILED = 'Golden Rules could not be loaded'
 const GOLDEN_RULES_FAILED_LINE = `${GOLDEN_RULES_FAILED}; they will be sent when NeuroStrata answers.`
 const GOLDEN_RULES_STALE_LINE =
@@ -9387,9 +9423,10 @@ export async function fetchGoldenRules(opts: {
               : { stateless: true }),
             ...(whole ? {} : { reports_resets: true }),
             ...(list ? { whole_list: true } : {}),
-            // The daemon refuses this combination.
+            // The daemon refuses this combination, and more ids than its
+            // limit: the oldest go, so those skipped last stay left out.
             ...(opts.skip?.length && (tracked || !list)
-              ? { skip: [...opts.skip] }
+              ? { skip: opts.skip.slice(-GOLDEN_RULES_MAX_SKIP) }
               : {}),
             ...(!list && opts.maxBytes !== undefined
               ? {
@@ -9421,6 +9458,8 @@ export async function fetchGoldenRules(opts: {
       reply.partial = true
   } catch (err) {
     const kind = mcpErrorKind(err) ?? 'malformed'
+    // It still says whether the give-backs were applied.
+    if (kind === 'tool_failed') body = failedReplyBody(err)
     reply = {
       status: 'failed',
       reason: kind === 'tool_failed' ? 'read_failed' : kind
@@ -9894,10 +9933,12 @@ export async function rulesForHook(opts: {
     : await (all ? chooseAll() : choose()).catch(
         () => render(failed, hardRoom) ?? later
       )
-  if (contextEmptied) queueGiveBacks(key, [FORGET_ALL_MARKER])
+  // Without a session the daemon keeps no record to forget.
+  if (contextEmptied && sessionId) queueGiveBacks(key, [FORGET_ALL_MARKER])
   await confirmAfterWrite({}, async () => {
     const owed = failedGiveBacks.get(key)
-    if (!owed || mcpClient?.hangs) return
+    // Kept for the session's next call when nothing could send them now.
+    if (!owed || !mcpClient || mcpClient.hangs) return
     failedGiveBacks.delete(key)
     await giveBackRequests(namespace, session, owed)
   })
@@ -11163,14 +11204,21 @@ export async function restorePrefetchDelivery(
 async function recallMemoriesForSubagentFile(
   namespace: string,
   filePath: string,
-  seenInPrompt: Set<string>
+  seenInPrompt: Set<string>,
+  timeoutMs?: number
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
   if (!mcpClient) return []
   let entries: RawFileRecallEntry[]
   try {
-    const text = await memoriesForFileText(namespace, normalized)
+    const text = await memoriesForFileText(
+      namespace,
+      normalized,
+      PREFETCH_MAX_CHARS,
+      undefined,
+      timeoutMs
+    )
     try {
       recordLocalSessionQuery(
         namespace,
@@ -11832,17 +11880,23 @@ async function resolveActiveTaskFromDaemonInner(
 async function collectSubagentExtraContext(
   prompt: string,
   namespace: string,
-  injection: string
+  injection: string,
+  deadline?: number
 ): Promise<string> {
   const extraLines: string[] = [injection]
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
+    const left = deadline === undefined ? undefined : deadline - Date.now()
+    if (left !== undefined && left <= 0) break
     try {
+      // A lookup past the deadline is aborted: it adds nothing, records
+      // nothing in the query ledger and leaves no request open.
       const snippets = await recallMemoriesForSubagentFile(
         namespace,
         fp,
-        seenInPrompt
+        seenInPrompt,
+        left
       )
       extraLines.push(...snippets)
     } catch {
@@ -11851,6 +11905,12 @@ async function collectSubagentExtraContext(
   }
   return extraLines.join('\n')
 }
+
+// How long a launch's guard may run before the optional file memories of its
+// prompts stop, counted from its start so the required rules lookup is
+// included: Hermes kills a guard hook after 5 s, and the Golden Rules block
+// alone is enough to launch.
+const SUBAGENT_PREFETCH_BUDGET_MS = 3000
 
 /**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
@@ -11939,6 +11999,96 @@ function collectSubagentPromptTargets(
   return targets
 }
 
+// delegate_task actions that act on children already running: none starts a
+// subagent, so none needs the Golden Rules block.
+const DELEGATE_TASK_CONTROL_ACTIONS = new Set([
+  'list',
+  'steer',
+  'stop',
+  'continue'
+])
+
+/**
+ * The prompt targets of a subagent call, and a write-back to run once the
+ * guard allowed it; null when the call starts no subagent. Hermes's
+ * delegate_task names each subagent's prompt `goal`, one per `tasks` entry
+ * (or a top-level `goal` in its legacy shape): each goal goes to the guard as
+ * a prompt, and the injected text goes back into the goal.
+ */
+function subagentLaunchTargets(
+  toolName: string,
+  input: unknown
+): {
+  targets: Record<string, unknown>[]
+  writeBack: () => void
+  refusal?: string
+} | null {
+  const targets = collectSubagentPromptTargets(input)
+  if (toolName !== 'delegate_task') return { targets, writeBack: () => {} }
+  // The call itself and its `input`/`args` wrappers, as for `prompt`.
+  const records = [...targets]
+  const goals: [Record<string, unknown>, Record<string, unknown>][] = []
+  const parsedTasks: [Record<string, unknown>, unknown[]][] = []
+  let carriesTasks = false
+  let unreadableTasks = false
+  for (const record of records) {
+    let tasks: unknown[] = Array.isArray(record.tasks) ? record.tasks : []
+    if (typeof record.tasks === 'string') {
+      // Hermes parses tasks sent as a JSON string, as small models do.
+      let parsed: unknown = null
+      try {
+        if (record.tasks.trim()) parsed = JSON.parse(record.tasks)
+      } catch {
+        // Python may still parse it (NaN, Infinity): refused below.
+        unreadableTasks = true
+      }
+      if (Array.isArray(parsed)) {
+        tasks = parsed
+        parsedTasks.push([record, parsed])
+      } else if (parsed !== null) unreadableTasks = true
+    }
+    if (tasks.length > 0) carriesTasks = true
+    for (const owner of [record, ...tasks]) {
+      if (!owner || typeof owner !== 'object' || Array.isArray(owner)) continue
+      const task = owner as Record<string, unknown>
+      // A blank goal is no job: it is not given the block.
+      if (typeof task.goal !== 'string' || !task.goal.trim()) continue
+      const proxy: Record<string, unknown> = { ...task, prompt: task.goal }
+      goals.push([task, proxy])
+      targets.push(proxy)
+    }
+  }
+  // Hermes trims and lowercases the action. A control action with no task,
+  // goal or prompt starts nothing, even beside a tasks string this check
+  // cannot read (Hermes ignores tasks there); any other call is a launch.
+  const named = records.find((record) => typeof record.action === 'string')
+  const action = named ? String(named.action).trim().toLowerCase() : ''
+  if (
+    DELEGATE_TASK_CONTROL_ACTIONS.has(action) &&
+    !carriesTasks &&
+    goals.length === 0 &&
+    targets.every((target) => typeof target.prompt !== 'string')
+  ) {
+    return null
+  }
+  // A batch this check cannot read would reach Hermes without the block.
+  if (unreadableTasks) {
+    return {
+      targets: [],
+      writeBack: () => {},
+      refusal:
+        'delegate_task `tasks` is a string that is not a JSON array; send the tasks as an array'
+    }
+  }
+  return {
+    targets,
+    writeBack: () => {
+      for (const [task, proxy] of goals) task.goal = proxy.prompt
+      for (const [record, tasks] of parsedTasks) record.tasks = tasks
+    }
+  }
+}
+
 /**
  * Inject the Golden Rules into every prompt target or refuse the launch. Used
  * by every subagent launch path (core hooks and the harness shims), so a
@@ -11951,6 +12101,7 @@ export async function guardSubagentPromptInjection(
   taskId?: string | null,
   sessionId?: string | null
 ): Promise<{ ok: boolean; reason?: string }> {
+  const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS
   const promptTargets = targets.filter(
     (target) => typeof target.prompt === 'string'
   )
@@ -11996,7 +12147,8 @@ export async function guardSubagentPromptInjection(
       await collectSubagentExtraContext(
         target.prompt as string,
         namespace,
-        resolved.injection
+        resolved.injection,
+        prefetchDeadline
       ),
       {
         agentId: resolveSubagentAgentId(target),
@@ -13694,16 +13846,22 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   )
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
-  if (isSubagentTool(toolName)) {
-    const injection = await guardSubagentPromptInjection(
-      collectSubagentPromptTargets(input),
-      config.namespace,
-      activeTaskId,
-      hostSessionId ?? activeSessionId
-    )
+  const launch = isSubagentTool(toolName)
+    ? subagentLaunchTargets(toolName, input)
+    : null
+  if (launch) {
+    const injection = launch.refusal
+      ? { ok: false, reason: launch.refusal }
+      : await guardSubagentPromptInjection(
+          launch.targets,
+          config.namespace,
+          activeTaskId,
+          hostSessionId ?? activeSessionId
+        )
     if (!injection.ok) {
       throw new Error(`Subagent launch blocked: ${injection.reason}`)
     }
+    launch.writeBack()
   }
 
   // Bug 5: file-touch recall, for every file the call touches.
@@ -14284,13 +14442,18 @@ export async function handleHookEvent(
     // Subagent tools: inject the Golden Rules or deny the launch. A daemon
     // error, a malformed listing or a missing block never becomes an allow
     // with the generic header.
-    if (isSubagentTool(toolNameRaw)) {
-      const injection = await guardSubagentPromptInjection(
-        collectSubagentPromptTargets(toolInput),
-        config.namespace,
-        activeTaskId,
-        eventSessionId ?? activeSessionId
-      )
+    const launch = isSubagentTool(toolNameRaw)
+      ? subagentLaunchTargets(toolNameRaw, toolInput)
+      : null
+    if (launch) {
+      const injection = launch.refusal
+        ? { ok: false, reason: launch.refusal }
+        : await guardSubagentPromptInjection(
+            launch.targets,
+            config.namespace,
+            activeTaskId,
+            eventSessionId ?? activeSessionId
+          )
       if (!injection.ok) {
         return {
           hookSpecificOutput: {
@@ -14300,6 +14463,7 @@ export async function handleHookEvent(
           }
         }
       }
+      launch.writeBack()
       // Codex rejects `continue` on PreToolUse replies; the allow decision
       // alone is the contract. `continue` stays on Stop replies below.
       return {
