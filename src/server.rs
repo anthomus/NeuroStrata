@@ -22935,6 +22935,10 @@ mod tests {
             !skipped.contains("r1"),
             "a kept offset skips the row: {skipped}"
         );
+        assert!(
+            !skipped.contains("ERROR") && skipped.contains("search_contract"),
+            "a kept offset gives an ordinary reply: {skipped}"
+        );
     }
 
     /// A scan cut short and refused keyword reads are both said, in that
