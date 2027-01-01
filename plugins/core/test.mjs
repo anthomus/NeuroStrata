@@ -3202,6 +3202,27 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
+  it('PreToolUse delegate_task refuses a tasks string it cannot read', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const input = {
+        goal: 'top job',
+        tasks: '[{"goal":"batch job","output_schema":{"maximum":Infinity}}]'
+      }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: input
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.equal(input.goal, 'top job')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse delegate_task puts the block in a top-level goal', async () => {
     const { server, url } = await createMockDaemonServer()
     try {

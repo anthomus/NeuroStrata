@@ -10774,6 +10774,7 @@ function subagentLaunchTargets(
   const goals: [Record<string, unknown>, Record<string, unknown>][] = []
   const parsedTasks: [Record<string, unknown>, unknown[]][] = []
   let carriesTasks = false
+  let unreadableTasks = false
   for (const record of records) {
     let tasks: unknown[] = Array.isArray(record.tasks) ? record.tasks : []
     if (typeof record.tasks === 'string') {
@@ -10785,8 +10786,9 @@ function subagentLaunchTargets(
           parsedTasks.push([record, parsed])
         }
       } catch {
-        // Hermes refuses a string it cannot parse: nothing is launched.
+        // Python may still parse it (NaN, Infinity): refused below.
       }
+      if (tasks.length === 0 && record.tasks.trim()) unreadableTasks = true
     }
     if (tasks.length > 0) carriesTasks = true
     for (const owner of [record, ...tasks]) {
@@ -10799,6 +10801,8 @@ function subagentLaunchTargets(
       targets.push(proxy)
     }
   }
+  // A batch this check cannot read would reach Hermes without the block.
+  if (unreadableTasks) return { targets: [], writeBack: () => {} }
   // Hermes trims and lowercases the action. A control action that carries
   // no task, goal or prompt starts nothing; any other is guarded like a launch.
   const named = records.find((record) => typeof record.action === 'string')

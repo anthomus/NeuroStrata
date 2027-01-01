@@ -541,8 +541,6 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
         self.assertIn("hook registration boom", buf.getvalue())
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestShimProjectRoot(unittest.TestCase):
@@ -589,3 +587,7 @@ class TestShimProjectRoot(unittest.TestCase):
             self.fake_ctx.session_cwd = session_cwd
             root = self.run_hook(tool_name="write", args={})
             self.assertEqual(root, os.path.realpath(os.getcwd()))
+
+
+if __name__ == "__main__":
+    unittest.main()
