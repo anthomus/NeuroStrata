@@ -89,6 +89,17 @@ fn attested_in(folder: &Path, session: &str) -> bool {
         .is_some_and(|v| v["sessions"][session]["attestation"].is_string())
 }
 
+/// Whether `folder`'s session file carries an attestation for `session` that
+/// the daemon verifies (bound to the namespace, the session and the folder,
+/// and not expired), as the end gate checks it.
+fn verified_in(folder: &Path, session: &str) -> bool {
+    let root = super::super::super::resolve_session_root_dir(folder);
+    matches!(
+        super::super::session_file_evidence(&root, NS, session),
+        super::super::SessionFileEvidence::Evidenced
+    )
+}
+
 /// A session that claimed its task for another worktree keeps its
 /// handoff note when it compacts in the folder it runs in: the claim
 /// signed the session there too. Both rows of the #847 probe: no session
@@ -2661,7 +2672,7 @@ async fn a_resumed_session_ends_again() {
     .await;
     assert!(revived, "the holder's call revives");
     assert!(
-        attested_in(f.repo.path(), "ses-a"),
+        verified_in(f.repo.path(), "ses-a"),
         "{}",
         session_file(f.repo.path())
     );
@@ -2778,7 +2789,7 @@ async fn a_revive_signs_the_folder_the_session_runs_in() {
     .await;
     assert!(claim_of(&f.store, &id).await.ended.is_none(), "revived");
     assert!(
-        attested_in(f.repo.path(), "ses-a"),
+        verified_in(f.repo.path(), "ses-a"),
         "{}",
         session_file(f.repo.path())
     );
@@ -2821,8 +2832,75 @@ async fn a_revive_does_not_recreate_a_removed_worktree() {
     assert!(revived, "the holder's call revives");
     assert!(!Path::new(&wt).exists(), "the removed worktree stays gone");
     assert!(
-        attested_in(f.repo.path(), "ses-a"),
+        verified_in(f.repo.path(), "ses-a"),
         "{}",
         session_file(f.repo.path())
     );
+}
+
+/// Session in the checkout, claim in a side worktree: after its end, the
+/// resumed session's first call names the worktree and passes the folder the
+/// session runs in as `cwd` beside it, so the revive signs that folder and the
+/// session's end from there passes. Driven through MCP dispatch,
+/// for a graph lookup and for `neurostrata_guard_validate`.
+#[tokio::test]
+async fn a_revive_naming_the_worktree_signs_the_session_folder_through_dispatch() {
+    for tool in ["neurostrata_search_memory", "neurostrata_guard_validate"] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let root = f.root();
+        let id = crate::server::with_authenticated_principal(
+            "anonymous",
+            claim_for_worktree(&f, "ses-a", &wt),
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let first = send(&f, "anonymous", event("end", "ses-a", &root), now).await;
+        assert_eq!(first["skipped"], Value::Null, "{tool}: {first}");
+        // The folder's proof from the claim is gone (aged out, or the file was
+        // replaced): only the revive can sign the session here again.
+        std::fs::remove_file(active_session_path(f.repo.path())).unwrap();
+        let arguments = match tool {
+            "neurostrata_search_memory" => json!({
+                "namespace": NS, "session_id": "ses-a", "query": "work",
+                "project_root": wt, "cwd": root,
+            }),
+            _ => json!({
+                "namespace": NS, "session_id": "ses-a", "action_type": "edit",
+                "payload": "src/lib.rs", "worktree": wt, "cwd": root,
+            }),
+        };
+        let request: crate::server::JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        }))
+        .expect("request");
+        crate::server::with_authenticated_principal(
+            "anonymous",
+            crate::server::process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                f.store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(32)),
+            ),
+        )
+        .await;
+        assert!(
+            claim_of(&f.store, &id).await.ended.is_none(),
+            "{tool}: revived"
+        );
+        assert!(
+            verified_in(f.repo.path(), "ses-a"),
+            "{tool}: {}",
+            session_file(f.repo.path())
+        );
+        let second = send(&f, "anonymous", event("end", "ses-a", &root), now + 40).await;
+        assert_eq!(second["skipped"], Value::Null, "{tool}: {second}");
+        assert!(
+            claim_of(&f.store, &id).await.ended.is_some(),
+            "{tool}: {second}"
+        );
+    }
 }

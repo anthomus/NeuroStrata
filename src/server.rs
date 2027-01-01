@@ -5352,7 +5352,7 @@ fn receipt_session(args: Option<&Value>) -> String {
 /// neither counts on a task nor renews a claim here. The dispatch receipt
 /// renews the named session's claim in the call's `project_root`, else its
 /// folderless pick and its claim in the caller's folder
-/// (`record_tool_receipt_renewing_in`).
+/// (`record_tool_receipt_renewing_from`).
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
