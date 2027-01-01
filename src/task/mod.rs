@@ -8086,13 +8086,6 @@ async fn build_task_graph_context_with_rules(
     let subagent_prompt = loop {
         let mut entries = golden_lines.clone();
         entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
-        if search_error.is_some()
-            && !golden_lines
-                .iter()
-                .any(|line| line == TASK_BLOCK_SEARCH_FAILED_LINE)
-        {
-            entries.push(TASK_BLOCK_SEARCH_PARTLY_FAILED_LINE.to_string());
-        }
         let render = |entries: &[String]| {
             render_subagent_prompt(
                 namespace,
@@ -8128,13 +8121,21 @@ async fn build_task_graph_context_with_rules(
                 "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
             );
         }
-        match left_out_line(rows_out, bridges_out, background_out) {
-            Some(line) => {
-                entries.push(line);
-                break render(&entries);
-            }
-            None => break candidate,
+        // Like the left-out line, the partly-failed line is added after the
+        // budget and not measured, so it never costs a memory its place.
+        let left_out = left_out_line(rows_out, bridges_out, background_out);
+        let partly_failed = search_error.is_some()
+            && !golden_lines
+                .iter()
+                .any(|line| line == TASK_BLOCK_SEARCH_FAILED_LINE);
+        if left_out.is_none() && !partly_failed {
+            break candidate;
         }
+        entries.extend(left_out);
+        if partly_failed {
+            entries.push(TASK_BLOCK_SEARCH_PARTLY_FAILED_LINE.to_string());
+        }
+        break render(&entries);
     };
     (auto_retrieved_context, subagent_prompt)
 }

@@ -93,12 +93,26 @@ async fn a_failed_memory_search_is_named_in_the_task_block() {
     let store = store_with_fact().await;
     let id = create_task(&store, "MyProj", "always use podman", 2).await;
     let (vector, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-    let (_, found) = build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
+    let (found_context, found) =
+        build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
+    assert_eq!(
+        found_context.get("search_error"),
+        Some(&Value::Null),
+        "{found_context}"
+    );
     assert!(found.contains("`fact-podman`"), "{found}");
     assert!(!found.contains(SEARCH_FAILED), "{found}");
 
     let failing = failing_from(&store, 0);
-    let (_, failed) = build_task_graph_context(&failing, "MyProj", &id, &vector, &payload).await;
+    let (failed_context, failed) =
+        build_task_graph_context(&failing, "MyProj", &id, &vector, &payload).await;
+    assert!(
+        failed_context["search_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("injected search failure")),
+        "{failed_context}"
+    );
+    assert!(!failed.contains(SEARCH_PARTLY_FAILED), "{failed}");
     assert!(!failed.contains("`fact-podman`"), "{failed}");
     assert!(failed.lines().any(|line| line == SEARCH_FAILED), "{failed}");
     assert!(!failed.contains(NOTHING_MATCHED), "{failed}");
@@ -163,10 +177,15 @@ async fn a_failed_wider_round_says_what_it_could_not_load() {
         kept.lines().any(|line| line == SEARCH_PARTLY_FAILED),
         "{kept}"
     );
-    assert!(context["search_error"].is_string(), "{context}");
+    assert!(
+        context["search_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("injected search failure")),
+        "{context}"
+    );
     // A search that never failed reports no error and no partial line.
     let (clean, whole) = build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
-    assert!(clean["search_error"].is_null(), "{clean}");
+    assert_eq!(clean.get("search_error"), Some(&Value::Null), "{clean}");
     assert!(!whole.contains(SEARCH_PARTLY_FAILED), "{whole}");
 }
 
@@ -200,6 +219,12 @@ async fn create_claim_and_listing_name_a_failed_search() {
         .as_str()
         .expect("id")
         .to_string();
+    let says_error = |reply: &str| {
+        serde_json::from_str::<Value>(reply).unwrap()["auto_retrieved_context"]["search_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("injected search failure"))
+    };
+    assert!(says_error(&created), "{created}");
     for block in [
         reply_block(&created),
         stored_block(&store, &created_id).await,
@@ -210,6 +235,7 @@ async fn create_claim_and_listing_name_a_failed_search() {
 
     let id = create_task(&store, "MyProj", "always use podman", 2).await;
     let claimed = claim_from(&failing, &id, "s1", root.path()).await;
+    assert!(says_error(&claimed), "{claimed}");
     for block in [reply_block(&claimed), stored_block(&store, &id).await] {
         assert!(block.lines().any(|line| line == SEARCH_FAILED), "{block}");
         assert!(!block.contains(NOTHING_MATCHED), "{block}");
@@ -249,29 +275,28 @@ async fn create_claim_and_listing_name_a_failed_search() {
 /// it stays.
 #[tokio::test]
 async fn a_failed_check_of_a_stored_block_keeps_the_failed_search_line() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "always use podman", 2).await;
-    let (_, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-    let block = format!(
-        "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n\
+    for line in [SEARCH_FAILED, SEARCH_PARTLY_FAILED] {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "always use podman", 2).await;
+        let (_, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let block = format!(
+            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n\
          - Namespace: `MyProj` | Task ID: `{id}` | Goal: always use podman\n\
          - Auto-Retrieved Governing Rules & Graph Nodes:\n  \
          - [rule] `rule-1` (memory): always use podman\n\
-         {SEARCH_FAILED}\n\
+         {line}\n\
          - Mandatory Graph-First Lookup Rule: check the block."
-    );
-    payload.metadata["task"]["subagent_prompt_injection"] = json!(block);
-    let unreadable: Arc<dyn VectorStore> = Arc::new(FaultStore {
-        fail_get_id: Some("rule-1".to_string()),
-        ..FaultStore::new(store.clone())
-    });
-    let checked = task_payload_without_retired_entries(&unreadable, "MyProj", &payload).await;
-    let checked = checked.metadata["task"]["subagent_prompt_injection"]
-        .as_str()
-        .unwrap();
-    assert!(
-        checked.lines().any(|line| line == SEARCH_FAILED),
-        "{checked}"
-    );
-    assert!(!checked.contains("`rule-1`"), "{checked}");
+        );
+        payload.metadata["task"]["subagent_prompt_injection"] = json!(block);
+        let unreadable: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_get_id: Some("rule-1".to_string()),
+            ..FaultStore::new(store.clone())
+        });
+        let checked = task_payload_without_retired_entries(&unreadable, "MyProj", &payload).await;
+        let checked = checked.metadata["task"]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap();
+        assert!(checked.lines().any(|l| l == line), "{checked}");
+        assert!(!checked.contains("`rule-1`"), "{checked}");
+    }
 }
