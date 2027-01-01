@@ -33305,6 +33305,10 @@ mod tests {
             .unwrap()["note"]
             .clone();
         assert!(!stored.as_str().unwrap().contains(&secret), "{stored}");
+        assert!(
+            !text.contains(&secret),
+            "no field echoes the secret: {text}"
+        );
         assert_eq!(reply["note_saved"]["note"], stored, "{text}");
         assert!(reply["note_saved"].get("head").is_none(), "{text}");
         assert!(
