@@ -9029,10 +9029,6 @@ function subagentLaunchTargets(toolName, input) {
         return { targets, writeBack: () => { } };
     }
     const record = input;
-    if (typeof record.action === 'string' &&
-        DELEGATE_TASK_CONTROL_ACTIONS.has(record.action)) {
-        return null;
-    }
     const owners = [record, ...(Array.isArray(record.tasks) ? record.tasks : [])];
     const goals = [];
     for (const owner of owners) {
@@ -9044,6 +9040,14 @@ function subagentLaunchTargets(toolName, input) {
         const proxy = { ...task, prompt: task.goal };
         goals.push([task, proxy]);
         targets.push(proxy);
+    }
+    // Hermes trims and lowercases the action. A control action that carries
+    // no goal starts nothing; one that does is guarded like a launch.
+    const action = typeof record.action === 'string' ? record.action.trim().toLowerCase() : '';
+    if (DELEGATE_TASK_CONTROL_ACTIONS.has(action) &&
+        goals.length === 0 &&
+        targets.every((target) => typeof target.prompt !== 'string')) {
+        return null;
     }
     return {
         targets,

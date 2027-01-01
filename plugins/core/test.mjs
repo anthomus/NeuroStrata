@@ -3245,6 +3245,68 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     })
   }
 
+  // Hermes ignores tasks on a control action, but a goal that would reach a
+  // child must never pass without the block: such a call is guarded.
+  for (const [label, extra] of [
+    ['tasks', { tasks: [{ goal: 'job' }] }],
+    ['a goal', { goal: 'job' }],
+    ['a prompt', { prompt: 'job' }]
+  ]) {
+    it(`PreToolUse delegate_task stop carrying ${label} is guarded`, async () => {
+      const { server, url } = await createMockDaemonServer({
+        taskListMode: 'missing-injection'
+      })
+      try {
+        await start(url)
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'delegate_task',
+          tool_input: { action: 'stop', subagent_id: 'sa-1', ...extra }
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  it('PreToolUse delegate_task reads the action as Hermes does', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { action: ' Stop ', subagent_id: 'sa-1' }
+      })
+      assert.notEqual(out.hookSpecificOutput?.permissionDecision, 'deny')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task with an unknown action is guarded', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { action: 'launch', tasks: [{ goal: 'job' }] }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse delegate_task action spawn is a launch', async () => {
     const { server, url } = await createMockDaemonServer({
       taskListMode: 'missing-injection'
