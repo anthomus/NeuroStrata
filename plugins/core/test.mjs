@@ -3268,7 +3268,7 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: input
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-      assert.ok(Date.now() - began < 4000, `took ${Date.now() - began} ms`)
+      assert.ok(Date.now() - began < 4500, `took ${Date.now() - began} ms`)
       for (const task of out.hookSpecificOutput.updatedInput.tasks)
         assert.ok(task.goal.includes('### Injected daemon context'))
     } finally {

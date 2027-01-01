@@ -649,12 +649,13 @@ impl ReplyCall {
                     .to_string(),
             );
         }
-        if let Some(agent) = args.get("agent_id") {
-            if !agent.is_null() && !agent.is_string() {
-                return Err(
-                    "agent_id must be a string: a subagent's id names its own context".to_string(),
-                );
-            }
+        if let Some(agent) = args.get("agent_id")
+            && !agent.is_null()
+            && !agent.is_string()
+        {
+            return Err(
+                "agent_id must be a string: a subagent's id names its own context".to_string(),
+            );
         }
         if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(None);

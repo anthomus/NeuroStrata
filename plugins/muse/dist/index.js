@@ -7366,16 +7366,24 @@ export const PREFETCH_MAX_CHARS = 6500;
  */
 export const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 /** One file's governing memories as a plain memories_for_file lookup. */
-function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
+function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot, timeoutMs) {
     if (!mcpClient)
         return Promise.reject(new Error('no MCP client'));
-    return mcpClient.callTool('neurostrata_memories_for_file', {
+    // An optional lookup past its time is aborted, not timed out: an abort
+    // does not mark the daemon as hanging for the calls that follow.
+    const controller = timeoutMs === undefined ? undefined : new AbortController();
+    const timer = controller &&
+        setTimeout(() => controller.abort(new Error('lookup budget spent')), timeoutMs);
+    timer?.unref?.();
+    return mcpClient
+        .callTool('neurostrata_memories_for_file', {
         namespace,
         path,
         limit: 5,
         max_chars: maxChars,
         ...(projectRoot ? { project_root: projectRoot } : {})
-    });
+    }, undefined, false, controller)
+        .finally(() => clearTimeout(timer));
 }
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
@@ -9306,7 +9314,7 @@ export async function restorePrefetchDelivery(namespace, recalls) {
     }
     await Promise.all([...bySession.values()].map(([session, requests]) => giveBackRequests(namespace, session, [...new Set(requests)])));
 }
-async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {
+async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt, timeoutMs) {
     const normalized = filePath.trim();
     if (normalized === '')
         return [];
@@ -9314,7 +9322,7 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
         return [];
     let entries;
     try {
-        const text = await memoriesForFileText(namespace, normalized);
+        const text = await memoriesForFileText(namespace, normalized, PREFETCH_MAX_CHARS, undefined, timeoutMs);
         try {
             recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
         }
@@ -9826,17 +9834,13 @@ async function collectSubagentExtraContext(prompt, namespace, injection, deadlin
     const files = extractRepoFilePaths(prompt).slice(0, 5);
     const seenInPrompt = new Set();
     for (const fp of files) {
-        const left = deadline === undefined ? Infinity : deadline - Date.now();
-        if (left <= 0)
+        const left = deadline === undefined ? undefined : deadline - Date.now();
+        if (left !== undefined && left <= 0)
             break;
         try {
-            const lookup = recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
-            const snippets = Number.isFinite(left)
-                ? await Promise.race([
-                    lookup,
-                    new Promise((done) => setTimeout(() => done([]), left).unref?.())
-                ])
-                : await lookup;
+            // A lookup past the deadline is aborted: it adds nothing, records
+            // nothing in the query ledger and leaves no request open.
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt, left);
             extraLines.push(...snippets);
         }
         catch {
@@ -9845,10 +9849,11 @@ async function collectSubagentExtraContext(prompt, namespace, injection, deadlin
     }
     return extraLines.join('\n');
 }
-// How long one launch may spend on the optional file memories of all its
-// prompts together: Hermes kills a guard hook after 5 s, and the Golden
-// Rules block alone is enough to launch.
-const SUBAGENT_PREFETCH_BUDGET_MS = 2000;
+// How long a launch's guard may run before the optional file memories of its
+// prompts stop, counted from its start so the required rules lookup is
+// included: Hermes kills a guard hook after 5 s, and the Golden Rules block
+// alone is enough to launch.
+const SUBAGENT_PREFETCH_BUDGET_MS = 3000;
 export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
     const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
     if (resolved.promptInjectionState === 'rules_unread') {
@@ -10005,6 +10010,7 @@ function subagentLaunchTargets(toolName, input) {
  * "allow with the generic header".
  */
 export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId) {
+    const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS;
     const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
@@ -10031,7 +10037,6 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId, s
             };
         }
     }
-    const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS;
     for (const target of unmarked) {
         injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection, prefetchDeadline), {
             agentId: resolveSubagentAgentId(target),

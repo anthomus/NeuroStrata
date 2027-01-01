@@ -1845,10 +1845,11 @@ fn file_passes(path: &Path, test: impl Fn(&str) -> bool) -> Option<bool> {
         return Some(false);
     }
     let modified = meta.modified().ok();
-    if let Some((len, at, answer)) = answers().get(path) {
-        if *len == meta.len() && Some(*at) == modified {
-            return Some(*answer);
-        }
+    if let Some((len, at, answer)) = answers().get(path)
+        && *len == meta.len()
+        && Some(*at) == modified
+    {
+        return Some(*answer);
     }
     let Ok(text) = std::fs::read_to_string(path) else {
         return Some(false);
@@ -1951,16 +1952,16 @@ pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Resul
         }
     }
     forget(&UNREFRESHED_PLUGINS, root);
-    if let Some(main) = main_checkout_for(root, now) {
-        if installed_plugins_ask_daemon(&main) == Some(false) {
-            if !try_again(&OLD_MAIN_CHECKOUTS, root, now) {
-                return Ok(false);
-            }
-            return Err(format!(
-                "the main checkout {} has an old plugin",
-                main.display()
-            ));
+    if let Some(main) = main_checkout_for(root, now)
+        && installed_plugins_ask_daemon(&main) == Some(false)
+    {
+        if !try_again(&OLD_MAIN_CHECKOUTS, root, now) {
+            return Ok(false);
         }
+        return Err(format!(
+            "the main checkout {} has an old plugin",
+            main.display()
+        ));
     }
     forget(&OLD_MAIN_CHECKOUTS, root);
     Ok(true)
@@ -3279,14 +3280,14 @@ fn may_replace_plugin_file(project_root: &Path, path: &Path, warnings: &mut Vec<
         return false;
     }
     // A FIFO or other special file would block the read: refuse it.
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.is_file() {
-            warnings.push(format!(
-                "skip plugin path {}: not a regular file",
-                path.display()
-            ));
-            return false;
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        warnings.push(format!(
+            "skip plugin path {}: not a regular file",
+            path.display()
+        ));
+        return false;
     }
     true
 }
@@ -3311,11 +3312,9 @@ fn write_plugin_file(
     // Temp file plus rename: a symlink planted at the file itself after
     // the check is replaced, not written through. A parent folder
     // swapped after the check is not caught.
-    if needs_write {
-        if let Err(e) = write_file(path, content) {
-            warnings.push(format!("{label} {}: {e}", path.display()));
-            return false;
-        }
+    if needs_write && let Err(e) = write_file(path, content) {
+        warnings.push(format!("{label} {}: {e}", path.display()));
+        return false;
     }
     true
 }

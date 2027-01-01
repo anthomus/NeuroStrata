@@ -8765,16 +8765,35 @@ function memoriesForFileText(
   namespace: string,
   path: string,
   maxChars = PREFETCH_MAX_CHARS,
-  projectRoot?: string
+  projectRoot?: string,
+  timeoutMs?: number
 ): Promise<string> {
   if (!mcpClient) return Promise.reject(new Error('no MCP client'))
-  return mcpClient.callTool('neurostrata_memories_for_file', {
-    namespace,
-    path,
-    limit: 5,
-    max_chars: maxChars,
-    ...(projectRoot ? { project_root: projectRoot } : {})
-  })
+  // An optional lookup past its time is aborted, not timed out: an abort
+  // does not mark the daemon as hanging for the calls that follow.
+  const controller = timeoutMs === undefined ? undefined : new AbortController()
+  const timer =
+    controller &&
+    setTimeout(
+      () => controller.abort(new Error('lookup budget spent')),
+      timeoutMs
+    )
+  timer?.unref?.()
+  return mcpClient
+    .callTool(
+      'neurostrata_memories_for_file',
+      {
+        namespace,
+        path,
+        limit: 5,
+        max_chars: maxChars,
+        ...(projectRoot ? { project_root: projectRoot } : {})
+      },
+      undefined,
+      false,
+      controller
+    )
+    .finally(() => clearTimeout(timer))
 }
 
 /** Whether OpenCode's event stream reports this plugin's session
@@ -11185,14 +11204,21 @@ export async function restorePrefetchDelivery(
 async function recallMemoriesForSubagentFile(
   namespace: string,
   filePath: string,
-  seenInPrompt: Set<string>
+  seenInPrompt: Set<string>,
+  timeoutMs?: number
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
   if (!mcpClient) return []
   let entries: RawFileRecallEntry[]
   try {
-    const text = await memoriesForFileText(namespace, normalized)
+    const text = await memoriesForFileText(
+      namespace,
+      normalized,
+      PREFETCH_MAX_CHARS,
+      undefined,
+      timeoutMs
+    )
     try {
       recordLocalSessionQuery(
         namespace,
@@ -11861,18 +11887,17 @@ async function collectSubagentExtraContext(
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
-    const left = deadline === undefined ? Infinity : deadline - Date.now()
-    if (left <= 0) break
+    const left = deadline === undefined ? undefined : deadline - Date.now()
+    if (left !== undefined && left <= 0) break
     try {
-      const lookup = recallMemoriesForSubagentFile(namespace, fp, seenInPrompt)
-      const snippets = Number.isFinite(left)
-        ? await Promise.race([
-            lookup,
-            new Promise<string[]>((done) =>
-              setTimeout(() => done([]), left).unref?.()
-            )
-          ])
-        : await lookup
+      // A lookup past the deadline is aborted: it adds nothing, records
+      // nothing in the query ledger and leaves no request open.
+      const snippets = await recallMemoriesForSubagentFile(
+        namespace,
+        fp,
+        seenInPrompt,
+        left
+      )
       extraLines.push(...snippets)
     } catch {
       // prefetch failures never block subagent injection
@@ -11881,10 +11906,11 @@ async function collectSubagentExtraContext(
   return extraLines.join('\n')
 }
 
-// How long one launch may spend on the optional file memories of all its
-// prompts together: Hermes kills a guard hook after 5 s, and the Golden
-// Rules block alone is enough to launch.
-const SUBAGENT_PREFETCH_BUDGET_MS = 2000
+// How long a launch's guard may run before the optional file memories of its
+// prompts stop, counted from its start so the required rules lookup is
+// included: Hermes kills a guard hook after 5 s, and the Golden Rules block
+// alone is enough to launch.
+const SUBAGENT_PREFETCH_BUDGET_MS = 3000
 
 /**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
@@ -12075,6 +12101,7 @@ export async function guardSubagentPromptInjection(
   taskId?: string | null,
   sessionId?: string | null
 ): Promise<{ ok: boolean; reason?: string }> {
+  const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS
   const promptTargets = targets.filter(
     (target) => typeof target.prompt === 'string'
   )
@@ -12112,7 +12139,6 @@ export async function guardSubagentPromptInjection(
       }
     }
   }
-  const prefetchDeadline = Date.now() + SUBAGENT_PREFETCH_BUDGET_MS
   for (const target of unmarked) {
     injectSubagentPrompt(
       target,

@@ -6147,10 +6147,10 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
     if namespace == "global" {
         let root = explicit_root_arg(arguments).map(std::path::Path::new);
         let marker = root.and_then(|root| crate::root_marker::find_root_marker(root).ok()?);
-        if let Some(project) = marker.map(|found| found.config.namespace) {
-            if project != "global" {
-                refresh_session_files_of(store, &project, arguments).await;
-            }
+        if let Some(project) = marker.map(|found| found.config.namespace)
+            && project != "global"
+        {
+            refresh_session_files_of(store, &project, arguments).await;
         }
     }
 }
