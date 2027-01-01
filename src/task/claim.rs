@@ -703,7 +703,7 @@ pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -
 /// update" would send a caller waiting on the wrong one.
 pub fn clock_name(claim: Option<&Claim>) -> &'static str {
     match claim {
-        Some(c) if !c.legacy => "the holder's last call",
+        Some(c) if !c.legacy => "the holder's last-seen time",
         _ => "the task's last update",
     }
 }
@@ -901,10 +901,13 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         return None;
     }
     let c = read?;
+    // An agent id equal to the holder's session id would disclose the
+    // session, which no refusal names.
     let agent = c
         .holder
         .agent_id
         .as_deref()
+        .filter(|a| a.trim() != c.holder.session_id.trim())
         .map(|a| format!(", agent '{a}'"))
         .unwrap_or_default();
     // Only a claim object is checked, and [`state`] calls one live only by a
@@ -918,13 +921,19 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. The claim goes stale after about {} minutes without its holder. {}{}",
         agent,
         seen,
         STALE_AFTER_SECS / 60,
+        TAKEOVER_NEEDS_AUTHORITY,
         RefusalCode::StatusHolderOnly.tag()
     ))
 }
+
+/// What the daemon accepts for a live-claim takeover (#672 P1-B: an
+/// authenticated admin or owner principal), shared by every refusal that
+/// points at takeover so none of them promises more than that.
+pub(crate) const TAKEOVER_NEEDS_AUTHORITY: &str = "Only an authenticated admin or owner principal may take a live claim at once: takeover: true, a reason, and the holder_session_id and holder_claimed_at supplied by the owner (not disclosed here; see NeuroStrata's docs/features-api/mcp-and-http-api.md). Without that authority, wait until the claim goes stale (see NeuroStrata's docs/features-api/mcp-and-http-api.md), or ask the owner.";
 
 fn parse_rfc3339_instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s).ok()
@@ -1524,6 +1533,67 @@ mod tests {
             legacy: false,
             corrupt_downgraded: false,
         }
+    }
+
+    /// A claim goes stale over STALE_AFTER_SECS since `seen_at`. Only some holder
+    /// calls renew `seen_at`, and an ordinary refresh of a valid stamp only
+    /// once it is SEEN_AT_REFRESH_SECS old (a future stamp is repaired at once),
+    /// so the texts name no calls and point to the documented list.
+    #[test]
+    fn a_claim_goes_stale_over_60_minutes_after_its_holder_was_last_seen() {
+        assert_eq!(
+            state(&claim(STALE_AFTER_SECS), None, NOW),
+            KernelClaimState::Live
+        );
+        assert_eq!(
+            state(&claim(STALE_AFTER_SECS + 1), None, NOW),
+            KernelClaimState::Stale
+        );
+        assert!(!seen_at_due(&claim(SEEN_AT_REFRESH_SECS - 1), NOW));
+        assert!(seen_at_due(&claim(SEEN_AT_REFRESH_SECS), NOW));
+        assert_eq!((STALE_AFTER_SECS / 60, SEEN_AT_REFRESH_SECS / 60), (60, 5));
+        let held = json!({ "id": "t", "status": "in_progress" });
+        let mut row = held.clone();
+        write_claim(row.as_object_mut().unwrap(), &claim(10), None);
+        let refused = refuse_non_holder(&row, Some("B"), NOW).expect("held by A");
+        assert!(
+            refused.contains("goes stale after about 60 minutes without its holder")
+                && refused.contains("NeuroStrata's docs/features-api/mcp-and-http-api.md"),
+            "{refused}"
+        );
+        // The stale advice comes once, from the shared sentence.
+        assert_eq!(
+            refused.matches("wait until the claim goes stale").count(),
+            1,
+            "{refused}"
+        );
+        for broad in [
+            "without a call",
+            "about an hour",
+            "within 5 minutes",
+            "calls keep",
+        ] {
+            assert!(!refused.contains(broad), "{broad}: {refused}");
+        }
+    }
+
+    /// A holder whose agent id equals its session id must not have the
+    /// session disclosed as an agent; a distinct agent id is still named.
+    #[test]
+    fn the_holder_only_refusal_never_prints_the_session_as_an_agent() {
+        let refusal = |agent: &str| {
+            let mut c = claim(10);
+            c.holder.agent_id = Some(agent.into());
+            let mut row = json!({ "id": "t", "status": "in_progress" });
+            write_claim(row.as_object_mut().unwrap(), &c, None);
+            refuse_non_holder(&row, Some("B"), NOW).expect("held by A")
+        };
+        for same in ["A", " A ", "A\t"] {
+            let refused = refusal(same);
+            assert!(!refused.contains("agent '"), "{same:?}: {refused}");
+        }
+        let other = refusal("sub-1");
+        assert!(other.contains("agent 'sub-1'"), "{other}");
     }
 
     #[test]

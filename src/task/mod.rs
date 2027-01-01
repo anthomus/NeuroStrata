@@ -10394,19 +10394,21 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is over {} minutes old. {}{}",
                 task.id,
                 clock,
                 age.unwrap_or(0),
                 clock,
                 gate::STALE_AFTER_SECS / 60,
+                claim::TAKEOVER_NEEDS_AUTHORITY,
                 claim::RefusalCode::HolderLive.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session. {}{}",
                 task.id,
+                claim::TAKEOVER_NEEDS_AUTHORITY,
                 claim::RefusalCode::TakeoverReasonRequired.tag()
             )));
         }
@@ -10414,14 +10416,16 @@ pub(crate) async fn claim_into(
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.{}",
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces. {}{}",
                     task.id,
+                    claim::TAKEOVER_NEEDS_AUTHORITY,
                     claim::RefusalCode::TakeoverHolderMissing.tag()
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.{}",
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live. {}{}",
                     task.id,
+                    claim::TAKEOVER_NEEDS_AUTHORITY,
                     claim::RefusalCode::TakeoverHolderChanged.tag()
                 )
             }));
@@ -10435,8 +10439,9 @@ pub(crate) async fn claim_into(
                 let p = p.trim();
                 if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).{}",
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient). {}{}",
                         task.id,
+                        claim::TAKEOVER_NEEDS_AUTHORITY,
                         claim::RefusalCode::TakeoverAuthorityRequired.tag()
                     )));
                 }
@@ -10453,8 +10458,9 @@ pub(crate) async fn claim_into(
                     takeover.and_then(|t| t.claimed_at),
                 ) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).{}",
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at as its field describes (the owner confirms the claim's own time, not only the session name). {}{}",
                         task.id,
+                        claim::TAKEOVER_NEEDS_AUTHORITY,
                         claim::RefusalCode::TakeoverUnconfirmed.tag()
                     )));
                 }
@@ -29885,6 +29891,107 @@ mod tests {
         }
     }
 
+    /// Every refusal that points at takeover says what the daemon accepts: a
+    /// live-claim takeover needs an authenticated admin or owner principal
+    /// (#672 P1-B), and a caller without it waits or asks the owner. None of
+    /// them may promise a takeover on the owner's word alone.
+    #[tokio::test]
+    async fn takeover_refusals_say_only_admin_or_owner_may_take_a_live_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let replies = [
+            claim_with(&store, &id, "ses_b", json!({})).await,
+            claim_with(&store, &id, "ses_b", json!({ "takeover": true })).await,
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so" }),
+            )
+            .await,
+            update_with(&store, &id, json!({ "session_id": "ses_b", "priority": 0 })).await,
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_x" }),
+            )
+            .await,
+            crate::server::with_authenticated_principal_for_test(
+                "anonymous",
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+                ),
+            )
+            .await,
+            crate::server::with_authenticated_principal_for_test(
+                "admin",
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a",
+                            "holder_claimed_at": "2020-01-01T00:00:00Z" }),
+                ),
+            )
+            .await,
+        ];
+        let codes = [
+            claim::RefusalCode::HolderLive,
+            claim::RefusalCode::TakeoverReasonRequired,
+            claim::RefusalCode::TakeoverHolderMissing,
+            claim::RefusalCode::StatusHolderOnly,
+            claim::RefusalCode::TakeoverHolderChanged,
+            claim::RefusalCode::TakeoverAuthorityRequired,
+            claim::RefusalCode::TakeoverUnconfirmed,
+        ];
+        assert!(
+            replies[0].contains("is over 60 minutes old"),
+            "a claim is stale only over 60 minutes: {}",
+            replies[0]
+        );
+        for (reply, code) in replies.iter().zip(codes) {
+            assert!(reply.starts_with("ERROR"), "{reply}");
+            assert_eq!(claim::refusal_code(reply), Some(code), "{reply}");
+            assert!(
+                reply.contains(claim::TAKEOVER_NEEDS_AUTHORITY),
+                "a takeover hint must name the authority it needs: {reply}"
+            );
+            assert!(
+                !reply.contains("ses_a"),
+                "a takeover hint must not disclose the holder: {reply}"
+            );
+            assert!(
+                !reply.contains("owner says that session is gone")
+                    && !reply.contains("ask the owner before taking it over"),
+                "a takeover hint must not promise the owner's word is enough: {reply}"
+            );
+        }
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("authenticated admin or owner"));
+        assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("goes stale"));
+        // Rule 21abb9a1: the details live in the API doc; the shared sentence
+        // points there and restates none of them.
+        assert!(
+            claim::TAKEOVER_NEEDS_AUTHORITY
+                .contains("see NeuroStrata's docs/features-api/mcp-and-http-api.md")
+        );
+        for detail in [
+            "in-progress task",
+            "a blocked task",
+            "last seen",
+            "updated_at",
+        ] {
+            assert!(
+                !claim::TAKEOVER_NEEDS_AUTHORITY.contains(detail),
+                "{detail}"
+            );
+        }
+    }
+
     /// F0126 (#746): every production place an optional caller session enters
     /// the task authority, how many there are, and what a missing one may do.
     /// A sessionless call is never a bypass: it is a non-holder to any claim.
@@ -30646,9 +30753,9 @@ mod tests {
     }
 
     /// A refusal measures the claim by the clock that keeps it live: the
-    /// holder's last call, not the task's last update.
+    /// holder's last-seen time, not the task's last update.
     #[tokio::test]
-    async fn a_refusal_names_the_holders_last_call() {
+    async fn a_refusal_names_the_holders_last_seen_time() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -30661,11 +30768,11 @@ mod tests {
         // A second can pass between the stamp and the refusal on a busy
         // machine, so allow a few seconds over the stamped age.
         let secs: u64 = refused
-            .split("the holder's last call was ")
+            .split("the holder's last-seen time was ")
             .nth(1)
             .and_then(|rest| rest.split("s ago").next())
             .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("no holder's last call in: {refused}"));
+            .unwrap_or_else(|| panic!("no holder's last-seen time in: {refused}"));
         assert!((1200..=1210).contains(&secs), "{refused}");
         assert!(!refused.contains("without an update"), "{refused}");
     }
