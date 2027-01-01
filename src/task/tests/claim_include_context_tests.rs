@@ -126,8 +126,9 @@ async fn a_release_carries_the_reclaim_hint_and_other_updates_do_not() {
     assert!(RECLAIM_HINT.contains("include_context: false"));
     let back = claim(&store, &id, json!({ "include_context": false })).await;
     assert_eq!(back["claimed"], json!(true), "{back}");
+    // Blocked is not claimable directly, so it gets no hint.
     let blocked = update(&store, &id, json!({ "status": "blocked", "note": "waits" })).await;
-    assert_eq!(blocked["reclaim_hint"], json!(RECLAIM_HINT), "{blocked}");
+    assert!(blocked.get("reclaim_hint").is_none(), "{blocked}");
 }
 
 #[tokio::test]

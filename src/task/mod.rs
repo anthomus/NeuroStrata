@@ -10803,8 +10803,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     task_claim_with_delivery(args, store, &Default::default()).await
 }
 
-/// Added to a task_update reply that moves a task from in_progress to open
-/// or blocked, whoever held it; the caller judges whether its context still
+/// Added to a task_update reply that moves a task from in_progress to open,
+/// whoever held it; the caller judges whether its context still
 /// has the task's context before claiming with `include_context: false`.
 pub(crate) const RECLAIM_HINT: &str = "To take this task back while this context still has its context, claim it with include_context: false.";
 
@@ -12379,7 +12379,8 @@ pub async fn handle_task_update(
     }
     let released = transition
         .as_ref()
-        .is_some_and(|t| t["from"] == "in_progress" && (t["to"] == "open" || t["to"] == "blocked"));
+        // Only to open: a blocked task must be reopened before a claim.
+        .is_some_and(|t| t["from"] == "in_progress" && t["to"] == "open");
     let mut reply = json!({
         "id": id,
         "namespace": namespace,
