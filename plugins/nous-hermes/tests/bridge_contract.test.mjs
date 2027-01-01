@@ -304,6 +304,130 @@ describe('nous-hermes canonical bridge contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  // Hermes 1.1.2's delegate_task carries each subagent's prompt as
+  // tasks[].goal and never sends `prompt`; strict mode must not refuse it.
+  test('delegate_task in strictMode gets the Golden Rules in each goal and is allowed', async () => {
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_task_list') {
+        // No task is claimed: the daemon sends the rules-only block.
+        return textRpc({
+          golden_rules_prompt: '### Hermes Rules Block',
+          tasks: []
+        })
+      }
+      return textRpc({})
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-'))
+    try {
+      const out = await runBridge({
+        v: 1,
+        op: 'before_tool',
+        hook: 'pre_tool_call',
+        payload: {
+          tool_name: 'delegate_task',
+          tool_input: {
+            tasks: [
+              { goal: 'first job', context: 'ctx' },
+              { goal: 'second job' }
+            ]
+          },
+          namespace: 'TestNS'
+        },
+        config: { strictMode: true, endpoint: daemon.endpoint },
+        projectRoot: dir,
+        sessionId: 'hermes-ses-goal'
+      })
+      assert.equal(out.ok, true)
+      assert.equal(out.result.decision, 'allow')
+      const tasks = out.result.modifiedArgs?.tasks
+      assert.equal(tasks?.length, 2)
+      for (const [i, job] of ['first job', 'second job'].entries()) {
+        assert.ok(tasks[i].goal.includes('### Hermes Rules Block'))
+        assert.ok(tasks[i].goal.endsWith(job))
+        assert.equal(tasks[i].prompt, undefined)
+      }
+      assert.equal(tasks[0].context, 'ctx')
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  // The goal handling is the same with strict mode on or off; only what
+  // happens without a block differs.
+  for (const strictMode of [true, false]) {
+    test(`delegate_task with strictMode ${strictMode}: goals get the block; without one it is ${strictMode ? 'blocked' : 'allowed with a warning'}`, async () => {
+      let rules = true
+      const daemon = await startMockDaemon((rpc) => {
+        if (rpc?.params?.name === 'neurostrata_task_list') {
+          return textRpc(
+            rules
+              ? { golden_rules_prompt: '### Hermes Rules Block', tasks: [] }
+              : { tasks: [] }
+          )
+        }
+        return textRpc({})
+      })
+      const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-'))
+      const call = (sessionId) =>
+        runBridge({
+          v: 1,
+          op: 'before_tool',
+          hook: 'pre_tool_call',
+          payload: {
+            tool_name: 'delegate_task',
+            tool_input: { tasks: [{ goal: 'job' }] },
+            namespace: 'TestNS'
+          },
+          config: { strictMode, endpoint: daemon.endpoint },
+          projectRoot: dir,
+          sessionId
+        })
+      try {
+        const given = await call(`hermes-goal-${strictMode}-a`)
+        assert.equal(given.result.decision, 'allow')
+        assert.ok(
+          given.result.modifiedArgs?.tasks[0].goal.includes(
+            '### Hermes Rules Block'
+          )
+        )
+        rules = false
+        const missing = await call(`hermes-goal-${strictMode}-b`)
+        assert.equal(missing.result.decision, strictMode ? 'block' : 'allow')
+        assert.match(String(missing.result.message), /Subagent launch blocked/)
+        assert.equal(missing.result.modifiedArgs, undefined)
+      } finally {
+        await daemon.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  test('delegate_task stop in strictMode is allowed without the Golden Rules', async () => {
+    const daemon = await startMockDaemon(() => textRpc({ tasks: [] }))
+    const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-'))
+    try {
+      const out = await runBridge({
+        v: 1,
+        op: 'before_tool',
+        hook: 'pre_tool_call',
+        payload: {
+          tool_name: 'delegate_task',
+          tool_input: { action: 'stop', subagent_id: 'sa-1' },
+          namespace: 'TestNS'
+        },
+        config: { strictMode: true, endpoint: daemon.endpoint },
+        projectRoot: dir,
+        sessionId: 'hermes-ses-stop'
+      })
+      assert.equal(out.ok, true)
+      assert.equal(out.result.decision, 'allow')
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 const HERE = dirname(fileURLToPath(import.meta.url))
