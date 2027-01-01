@@ -3,7 +3,7 @@
 //! builds neither; a release tells the agent it can use it
 //! (neurostrata-7o0r).
 use super::*;
-use crate::context::delivered::DeliveredLedger;
+use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
 
 async fn claim(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> Value {
     let mut args =
@@ -90,8 +90,14 @@ async fn a_claim_by_default_or_with_null_still_carries_the_context() {
     let store = store_with_namespace("MyProj").await;
     let id = task_with_context(&store).await;
     let reply = claim(&store, &id, json!({ "include_context": null })).await;
-    assert!(reply.get("auto_retrieved_context").is_some(), "{reply}");
-    assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
+    assert!(reply["auto_retrieved_context"].is_object(), "{reply}");
+    let block = reply["subagent_prompt_injection"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        block.contains("write the parser") && block.contains("Run the parser tests"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
@@ -164,6 +170,13 @@ async fn a_claim_without_context_is_smaller_by_the_block() {
     update(&store, &id, json!({ "status": "open", "note": "pushing" })).await;
     let lean_text = raw(json!({ "include_context": false })).await;
     let full: Value = serde_json::from_str(&full_text).unwrap();
+    let lean: Value = serde_json::from_str(&lean_text).unwrap_or_else(|_| panic!("{lean_text}"));
+    assert_eq!(full["claimed"], json!(true), "{full_text}");
+    assert_eq!(lean["claimed"], json!(true), "{lean_text}");
+    assert!(
+        lean.get("subagent_prompt_injection").is_none(),
+        "{lean_text}"
+    );
     let block = full["subagent_prompt_injection"]
         .as_str()
         .filter(|b| !b.is_empty())
@@ -189,7 +202,55 @@ async fn a_claim_without_context_keeps_the_stored_block() {
     let before = stored(store.get("MyProj", &id).await.unwrap());
     assert!(before.as_str().is_some_and(|b| !b.is_empty()), "{before}");
     update(&store, &id, json!({ "status": "open", "note": "pushing" })).await;
+    // A new Golden Rule would show in a rebuilt block: the block must be the
+    // old one, not rebuilt.
+    put_tied_memory(
+        &store,
+        "g2",
+        "rule",
+        "Tag every release commit.",
+        json!({ "pinned": true, "source": "test" }),
+    )
+    .await;
     claim(&store, &id, json!({ "include_context": false })).await;
     let after = stored(store.get("MyProj", &id).await.unwrap());
     assert_eq!(after, before);
+    assert!(
+        !after
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tag every release"),
+        "{after}"
+    );
+}
+
+/// A reported session: a claim without context records no rule as sent, so a
+/// later claim with context still brings the Golden Rules whole.
+#[tokio::test]
+async fn a_claim_without_context_records_nothing_as_sent_for_a_reported_session() {
+    let store = store_with_namespace("MyProj").await;
+    let id = task_with_context(&store).await;
+    let ledger = DeliveredLedger::default();
+    ledger.begin_session_epoch(
+        &SessionScope::new("MyProj", "s1", None),
+        EpochStart::Startup,
+    );
+    let on = |extra: Value| {
+        let mut args =
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "s1" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        task_claim_with_delivery(args, store.clone(), &ledger)
+    };
+    let lean: Value = serde_json::from_str(&on(json!({ "include_context": false })).await).unwrap();
+    assert!(lean.get("auto_retrieved_context").is_none(), "{lean}");
+    update(&store, &id, json!({ "status": "open", "note": "pushing" })).await;
+    let full: Value = serde_json::from_str(&on(json!({})).await).unwrap();
+    let block = full["subagent_prompt_injection"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(block.contains("Run the parser tests"), "{full}");
+    let rules = full["auto_retrieved_context"]["golden_rules"].to_string();
+    assert!(rules.contains("Run the parser tests"), "{full}");
 }

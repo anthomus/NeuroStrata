@@ -11172,8 +11172,8 @@ pub async fn task_claim_with_delivery(
     };
     {
         // Without the context the stored block is not rebuilt: it still
-        // feeds the session file, cleaned below as on every save; task_list
-        // builds a fresh one on request.
+        // feeds the session file, and is cleaned below before this save;
+        // task_list builds a fresh one on request.
         if include_context {
             let (_public_ctx, public_prompt) =
                 build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload)
@@ -12107,8 +12107,9 @@ pub async fn handle_task_update(
         if let Some(prompt) = refreshed_prompt {
             obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
         } else if rename_note.is_some() {
-            // Renamed but not in_progress: drop stale block so a later claim/update
-            // rebuilds a fresh public-only one.
+            // Renamed but not in_progress: drop stale block so a later claim
+            // with context, or an update while in progress, rebuilds a fresh
+            // public-only one.
             obj.remove("subagent_prompt_injection");
         }
         if let Some(p) = priority {
