@@ -304,13 +304,32 @@ pub(in crate::store::ladybug::tests) async fn census_fixture(store: &LadybugStor
 }
 
 /// A fallback-only corpus: rows whose `metadata.governs` names the path
-/// but whose edge never materialised.
+/// but whose edge never materialised. With `linked`, each also relates to a
+/// rule of its own.
 ///
 /// A `fact` is used on purpose: a `rule` naming a missing target
 /// materialises a stub file node, and the hit would come from the edge
 /// path instead of the fallback.
-pub(in crate::store::ladybug::tests) async fn fallback_corpus(store: &LadybugStore, count: usize) {
+pub(in crate::store::ladybug::tests) async fn fallback_corpus(
+    store: &LadybugStore,
+    count: usize,
+    linked: bool,
+) {
     for i in 0..count {
+        let mut related = Vec::new();
+        if linked {
+            let target = format!("target-{i:04}");
+            store
+                .upsert(
+                    "probe",
+                    &target,
+                    vec![0.0; 4],
+                    retired_test_payload("rule", "agent", json!({})),
+                )
+                .await
+                .unwrap();
+            related.push(target);
+        }
         store
             .upsert(
                 "probe",
@@ -321,6 +340,7 @@ pub(in crate::store::ladybug::tests) async fn fallback_corpus(store: &LadybugSto
                     "agent",
                     json!({
                         "governs": ["src/a.rs"],
+                        "related_to": related,
                         "valid_from": 1_700_000_000,
                     }),
                 ),

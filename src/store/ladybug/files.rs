@@ -24,8 +24,10 @@ use super::is_mesh_conflicting;
 use super::is_registry_row;
 use super::is_retired_at;
 use super::is_store_busy;
+use super::key_read_batches;
 use super::parse_metadata_or_warn;
 use super::row_source_key;
+use super::rows_by_id;
 use super::split_scoped_id;
 use super::stop_checkpoints_after_failure;
 use anyhow::Result;
@@ -37,10 +39,10 @@ use std::collections::HashSet;
 impl LadybugStore {
     /// How many `linked_files` census queries this store has run.
     ///
-    /// The folded census reads the fan-out inside the candidate queries, so
-    /// this only moves for the hits no edge query reached (the metadata
-    /// fallback), and the fallback reads them all in one query. A test that
-    /// seeds a large hit set asserts it does not grow.
+    /// The folded census finds the fan-out inside the candidate queries, so
+    /// this moves for the linked rows read by key and for the link query of
+    /// the metadata fallback. It grows by one for every `KEY_READ_BATCH`
+    /// distinct linked rows, not with the hits.
     #[cfg(test)]
     pub fn census_reads(&self) -> u64 {
         self.census_reads.load(std::sync::atomic::Ordering::Relaxed)
@@ -104,76 +106,169 @@ pub(super) fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
         })
 }
 
+/// A linked row as far as the `linked_files` census judges it.
+pub(super) struct LinkedRow {
+    namespace: String,
+    location: String,
+    memory_type: String,
+    metadata: Value,
+}
+
+/// The rows behind the edges of one lookup. An edge query returns ids only:
+/// joined with whole rows it repeats a memory's text and metadata for every row
+/// the memory links to, megabytes per query. Here a memory is read once as a
+/// hit, and once without its text if another memory links to it. Read in the
+/// same store turn as the edges, so both show the same moment.
+pub(super) struct EdgeRows<'r, 'db> {
+    conn: &'r Connection<'db>,
+    pub(super) hits: HashMap<String, MemoryPayload>,
+    pub(super) linked: HashMap<String, LinkedRow>,
+    /// How many queries read `linked`, for `LadybugStore::census_reads`.
+    pub(super) linked_reads: usize,
+    /// How many queries read `hits`.
+    #[cfg(test)]
+    pub(super) hit_reads: usize,
+}
+
+impl<'r, 'db> EdgeRows<'r, 'db> {
+    pub(super) fn new(conn: &'r Connection<'db>) -> Self {
+        Self {
+            conn,
+            hits: HashMap::new(),
+            linked: HashMap::new(),
+            linked_reads: 0,
+            #[cfg(test)]
+            hit_reads: 0,
+        }
+    }
+
+    pub(super) fn load_hits<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        let missing: Vec<&str> = ids.filter(|id| !self.hits.contains_key(*id)).collect();
+        #[cfg(test)]
+        {
+            self.hit_reads += key_read_batches(missing.iter().copied()).len();
+        }
+        let found = rows_by_id(self.conn, None, missing)?;
+        self.hits.extend(found);
+        Ok(())
+    }
+
+    pub(super) fn load_linked<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
+        let missing: Vec<&str> = ids.filter(|id| !self.linked.contains_key(*id)).collect();
+        for id_list in key_read_batches(missing) {
+            self.linked_reads += 1;
+            for row in self.conn.query(&format!(
+                "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted RETURN m.id, m.namespace, m.location, m.memory_type, m.metadata"
+            ))? {
+                let row = row.row_result()?;
+                self.linked.insert(
+                    format!("{}", row[0]),
+                    LinkedRow {
+                        namespace: format!("{}", row[1]),
+                        location: format!("{}", row[2]),
+                        memory_type: format!("{}", row[3]),
+                        metadata: parse_metadata_or_warn(&format!("{}", row[4]), "metadata"),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn hit(&self, id: &str) -> Result<&MemoryPayload> {
+        self.hits.get(id).ok_or_else(|| edge_without_row(id))
+    }
+
+    fn linked(&self, id: &str) -> Result<&LinkedRow> {
+        self.linked.get(id).ok_or_else(|| edge_without_row(id))
+    }
+}
+
+/// Reported, not skipped: a lookup that leaves out a memory must not look
+/// complete.
+fn edge_without_row(id: &str) -> anyhow::Error {
+    anyhow::anyhow!("an edge names the memory '{id}', but no row has that id")
+}
+
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id, the hit's metadata and the edge's extractor (the optional 11th
+/// target id, the hit's metadata and the edge's extractor (the optional fourth
 /// column, empty when the query returns none) to the match kind it
 /// represents, or to `None` when that edge does not make the memory a match;
 /// `edge_name` names the relation in the explanation (`governs` vs
 /// `relates to`).
 fn edge_hits_from_rows(
-    conn: &Connection,
     query: &str,
     memory_types: &[String],
     kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<Vec<MemoryHit>> {
+    let conn = rows.conn;
     let now = chrono::Utc::now().timestamp();
-    let rows = conn.query(query)?;
-    let mut hits = Vec::new();
-    for row in rows {
+    let mut edges = Vec::new();
+    for row in conn.query(query)? {
         let row = row.row_result()?;
-        let target_id = format!("{}", row[0]);
-        let id = format!("{}", row[1]);
-        let content = format!("{}", row[2]);
-        let memory_type = format!("{}", row[3]);
-        let metadata_str = format!("{}", row[4]);
-        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+        let extractor = match row.get(3) {
+            Some(lbug::Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        edges.push((
+            format!("{}", row[0]),
+            format!("{}", row[1]),
+            format!("{}", row[2]),
+            extractor,
+        ));
+    }
+    rows.load_hits(edges.iter().map(|(_, id, _, _)| id.as_str()))?;
+    rows.load_linked(edges.iter().map(|(_, _, fan, _)| fan.as_str()))?;
 
+    let mut hits = Vec::new();
+    // One hit per edge: the join repeats it for every row it is linked to.
+    let mut seen = HashSet::new();
+    for (target_id, id, fan_id, extractor) in &edges {
         // The hit's own fan-out rides along with the hit: the query joins the
-        // hit with every `GOVERNS`/`RELATES_TO` target it reaches, so the
-        // `linked_files` count costs no census query at all. The columns
-        // after the hit's own are the fan-out target's id, namespace,
-        // location, type and metadata.
-        let fan_id = format!("{}", row[5]);
-        let fan_ns = format!("{}", row[6]);
-        let fan_location = format!("{}", row[7]);
-        let fan_type = format!("{}", row[8]);
-        let fan_metadata = parse_metadata_or_warn(&format!("{}", row[9]), "metadata");
+        // hit with every `GOVERNS`/`RELATES_TO` target it reaches, and the
+        // targets' rows were read together above. It is counted in full,
+        // whether or not the hit itself survives the filters below.
+        let fan = rows.linked(fan_id)?;
         if let Some(key) = census_target_key(
             CensusTarget {
-                target: &fan_id,
-                target_ns: &fan_ns,
-                location: &fan_location,
-                target_type: &fan_type,
-                metadata: &fan_metadata,
+                target: fan_id,
+                target_ns: &fan.namespace,
+                location: &fan.location,
+                target_type: &fan.memory_type,
+                metadata: &fan.metadata,
                 active_by_ns,
             },
             conn,
             now,
         )? {
-            census.note(&id, key, fan_type == "directory");
+            census.note(id, key, fan.memory_type == "directory");
         }
-        // The join read this hit's fan-out in full, whether or not the hit
-        // itself survives the filters below.
+        if !seen.insert((target_id, id, extractor)) {
+            continue;
+        }
+        let MemoryPayload {
+            content,
+            memory_type,
+            metadata,
+            ..
+        } = rows.hit(id)?;
 
-        if !memory_types.is_empty() && !memory_types.iter().any(|t| t == &memory_type) {
+        if !memory_types.is_empty() && !memory_types.iter().any(|t| t == memory_type) {
             continue;
         }
         // The domain registry row is bookkeeping, not guidance for any file.
-        if is_archived(&metadata)
-            || is_retired_at(&metadata, now)
-            || is_mesh_conflicting(&metadata)
-            || is_registry_row(&metadata)
+        if is_archived(metadata)
+            || is_retired_at(metadata, now)
+            || is_mesh_conflicting(metadata)
+            || is_registry_row(metadata)
         {
             continue;
         }
-        let extractor = match row.get(10) {
-            Some(lbug::Value::String(s)) => s.as_str(),
-            _ => "",
-        };
-        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
+        let Some(match_kind) = kind_of(target_id, metadata, extractor) else {
             continue;
         };
         let access_count = metadata
@@ -181,13 +276,13 @@ fn edge_hits_from_rows(
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         hits.push(MemoryHit {
-            id,
-            memory_type,
-            content,
+            id: id.clone(),
+            memory_type: memory_type.clone(),
+            content: content.clone(),
             match_kind,
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
-            metadata,
+            metadata: metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
         });
@@ -206,13 +301,13 @@ fn edge_hits_from_rows(
 /// The join is an inner join, and that is safe: a hit found here always has
 /// at least one `GOVERNS`/`RELATES_TO` edge -- the very edge that found it.
 fn graph_hits_from_edges(
-    conn: &Connection,
     namespace: &str,
     candidates: &[(String, GraphMatchKind)],
     file_ids: &[String],
     memory_types: &[String],
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<Vec<MemoryHit>> {
     let safe_ns = escape_ladybug_string(namespace);
     let mut hits = Vec::new();
@@ -229,11 +324,10 @@ fn graph_hits_from_edges(
             .collect();
 
         let governs_query = format!(
-            "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id",
             id_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &governs_query,
             memory_types,
             |target, _, _| {
@@ -247,12 +341,13 @@ fn graph_hits_from_edges(
             "governs",
             census,
             active_by_ns,
+            rows,
         )?);
 
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
+            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id, r.extractor",
             id_list, safe_ns
         );
         // Only this orientation carries automatic mention links (the mention
@@ -260,7 +355,6 @@ fn graph_hits_from_edges(
         // folder does not count when the memory governs a file inside it; a
         // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
-            conn,
             &relates_out_query,
             memory_types,
             |target, metadata, extractor| {
@@ -277,19 +371,20 @@ fn graph_hits_from_edges(
             "relates to",
             census,
             active_by_ns,
+            rows,
         )?);
         let relates_in_query = format!(
-            "MATCH (m:Memory)<-[:RELATES_TO]-(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)<-[:RELATES_TO]-(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id",
             id_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &relates_in_query,
             memory_types,
             |_, _, _| Some(GraphMatchKind::Related),
             "relates to",
             census,
             active_by_ns,
+            rows,
         )?);
     }
 
@@ -300,17 +395,17 @@ fn graph_hits_from_edges(
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "MATCH (m:Memory)-[:GOVERNS]->(sym:Memory)<-[:CONTAINS]-(f:Memory) WHERE f.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN sym.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[:GOVERNS]->(sym:Memory)<-[:CONTAINS]-(f:Memory) WHERE f.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN sym.id, m.id, fan.id",
             file_list, safe_ns
         );
         hits.extend(edge_hits_from_rows(
-            conn,
             &query,
             memory_types,
             |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
             "governs",
             census,
             active_by_ns,
+            rows,
         )?);
     }
 
@@ -641,10 +736,10 @@ fn add_metadata_fallback_hits(
 /// The census used to run one query per this many hit ids, so the total work
 /// grew with the *pre-limit* hit count (fan-out feeds the ranking, so the
 /// census cannot be measured after truncation). The census is folded into the
-/// candidate queries now: every hit comes back with its own fan-out, and the
-/// metadata fallback reads its fan-out in one query, so the counts cost no
-/// census query per batch of hits. The batching survives only in the oracle,
-/// which is the reference the fold is compared against.
+/// candidate queries now: every hit comes back with the ids of its own fan-out,
+/// the metadata fallback reads its links in one query, and the rows are read by
+/// key, `KEY_READ_BATCH` distinct ids at a time. This batching survives only in
+/// the oracle, which is the reference the fold is compared against.
 ///
 /// 128 is a transport cap, not a semantic limit: it keeps every generated
 /// query far below the engine's statement-length headroom. Hit counts above
@@ -862,13 +957,14 @@ pub(super) fn set_linked_files_batched(
     Ok(())
 }
 
-/// Reads the fan-out of the metadata-fallback hits in ONE query.
+/// Reads the fan-out of the metadata-fallback hits: one query for the links,
+/// then the linked rows the edge queries did not load yet, by key.
 ///
 /// The fallback hits are the rows whose `metadata.governs` names the path but
 /// whose edge never materialised. Their fan-out used to be read in batches of
 /// `LINKED_FILES_ID_BATCH` hit ids, so the total work grew with the number of
 /// fallback hits. One namespace-and-type scoped query reads the fan-out of
-/// every row of that shape at once: the reads are constant, and the counts
+/// every row of that shape at once, and the counts
 /// are the same ones the batched oracle produces, because the same
 /// `census_target_key` judges every target.
 ///
@@ -876,46 +972,46 @@ pub(super) fn set_linked_files_batched(
 /// fallback hit with no edge at all has no row here, and it must still be a
 /// hit with a count of zero.
 ///
-/// Returns how many queries it ran.
+/// Returns how many link queries it ran; `rows` counts the row reads.
 fn read_fallback_fan_out(
-    conn: &Connection,
     safe_ns: &str,
     memory_types: &[String],
     fallback_ids: &std::collections::HashSet<String>,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    rows: &mut EdgeRows<'_, '_>,
 ) -> Result<usize> {
     if fallback_ids.is_empty() {
         return Ok(0);
     }
+    let conn = rows.conn;
     let where_clause = match memory_type_condition(memory_types) {
         Some(tc) => format!("m.namespace = '{}' AND {}", safe_ns, tc),
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) WHERE {} RETURN DISTINCT m.id, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+        "MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) WHERE {} RETURN DISTINCT m.id, fan.id",
         where_clause
     );
     let now = chrono::Utc::now().timestamp();
-    let rows = conn.query(&query)?;
-    for row in rows {
+    let mut links = Vec::new();
+    for row in conn.query(&query)? {
         let row = row.row_result()?;
         let id = format!("{}", row[0]);
-        if !fallback_ids.contains(&id) {
-            continue;
+        if fallback_ids.contains(&id) {
+            links.push((id, format!("{}", row[1])));
         }
-        let target = format!("{}", row[1]);
-        let target_ns = format!("{}", row[2]);
-        let location = format!("{}", row[3]);
-        let target_type = format!("{}", row[4]);
-        let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
+    }
+    rows.load_linked(links.iter().map(|(_, target)| target.as_str()))?;
+    for (id, target) in &links {
+        let row = rows.linked(target)?;
         let Some(key) = census_target_key(
             CensusTarget {
-                target: &target,
-                target_ns: &target_ns,
-                location: &location,
-                target_type: &target_type,
-                metadata: &metadata,
+                target,
+                target_ns: &row.namespace,
+                location: &row.location,
+                target_type: &row.memory_type,
+                metadata: &row.metadata,
                 active_by_ns,
             },
             conn,
@@ -924,7 +1020,7 @@ fn read_fallback_fan_out(
         else {
             continue;
         };
-        census.note(&id, key, target_type == "directory");
+        census.note(id, key, row.memory_type == "directory");
     }
     // A fallback hit with no edge has no row above, and it counts zero: the
     // hit itself came from the declaration scan, so it is a hit either way.
@@ -1293,17 +1389,18 @@ impl LadybugStore {
                 #[cfg(test)]
                 let shared = paths.len() > 1;
                 let mut declarations = None;
+                let mut edge_rows = EdgeRows::new(conn);
                 let mut form_hits = Vec::with_capacity(paths.len());
                 for (path, targets) in paths.iter().zip(targets) {
                     let mut form = FileFormHits::default();
                     form.hits = match graph_hits_from_edges(
-                        conn,
                         &ns,
                         &targets.matches,
                         &targets.files,
                         &types,
                         &mut form.census,
                         &mut form.census_active,
+                        &mut edge_rows,
                     ) {
                         Ok(hits) => hits,
                         Err(error) => {
@@ -1337,12 +1434,12 @@ impl LadybugStore {
                     // Edge hits carry their own fan-out. Read the metadata
                     // hits' fan-out before starting the next form's edges.
                     let result = read_fallback_fan_out(
-                        conn,
                         &safe_ns,
                         &types,
                         &form.fallback_ids,
                         &mut form.census,
                         &mut form.census_active,
+                        &mut edge_rows,
                     )
                     .map(|reads| {
                         census_reads.fetch_add(reads as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1351,6 +1448,10 @@ impl LadybugStore {
                     .map_err(explain_form_error);
                     form_hits.push(result);
                 }
+                census_reads.fetch_add(
+                    edge_rows.linked_reads as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 Ok(form_hits)
             })
             .await?;

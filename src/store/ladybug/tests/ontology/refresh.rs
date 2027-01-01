@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::ladybug::tests::common::{delete_row_raw, rule_payload};
+use crate::store::ladybug::tests::common::{delete_row_raw, retired_test_payload, rule_payload};
 use crate::store::ladybug::tests::ontology::support::{
     OWL, ontology_payload, ontology_row_metadata, rule_shape, seed_registry_row, seed_row,
     set_row_metadata, test_store,
@@ -461,6 +461,131 @@ async fn refresh_ontology_loads_v2_entries() {
         Some("auth".to_string())
     );
     assert!(idx.expand_domain("auth").contains(&"tls".to_string()));
+}
+
+/// Read by key or in one scan, a listing is the same rows.
+#[tokio::test]
+async fn rows_read_by_key_are_the_rows_one_scan_returns() {
+    let dir = std::env::temp_dir().join(format!("ns-rows-where-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("probe").await.expect("create the schema");
+    for (namespace, id, memory_type) in [
+        ("probe", "a", "task"),
+        ("probe", "b", "task"),
+        ("probe", "c", "task"),
+        ("probe", "d", "fact"),
+        ("other", "e", "task"),
+    ] {
+        let mut row = retired_test_payload(memory_type, "owner", json!({"title": id}));
+        row.content = format!("text of {id}");
+        row.location = format!("src/{id}.rs");
+        store
+            .upsert(namespace, id, vec![1.0, 0.0, 0.0, 0.0], row)
+            .await
+            .unwrap();
+    }
+    // One scan; by key, with room to spare and exactly full; too many.
+    for by_key in [0, 10, 3, 2] {
+        let mut rows = store
+            .with_conn(move |conn| {
+                rows_where(
+                    conn,
+                    "m.namespace = 'probe' AND m.memory_type = 'task'",
+                    by_key,
+                )?
+                .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        let ids: Vec<&str> = rows.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"], "by_key {by_key}");
+        for (id, namespace, row) in &rows {
+            assert_eq!(namespace, "probe", "{id}, by_key {by_key}");
+            let alone = store.get("probe", id).await.unwrap().unwrap().1;
+            assert_eq!(
+                serde_json::to_value(row).unwrap(),
+                serde_json::to_value(alone).unwrap(),
+                "{id}, by_key {by_key}"
+            );
+        }
+    }
+}
+
+/// The short way for `resolve_namespace`: it may only answer yes for the
+/// exact spelling, or a case variant would be used as given.
+#[tokio::test]
+async fn only_the_exact_name_of_a_namespace_is_registered() {
+    let dir = std::env::temp_dir().join(format!("ns-registered-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("Probe").await.expect("create the schema");
+    let row = |metadata| MemoryPayload {
+        content: "text".to_string(),
+        user_id: "system".to_string(),
+        memory_type: "fact".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    let vector = vec![1.0, 0.0, 0.0, 0.0];
+    let registry = row(crate::registry::registry_metadata_v2(&[]));
+    let id = crate::registry::registry_row_id("Probe");
+    store
+        .upsert("Probe", &id, vector.clone(), registry)
+        .await
+        .unwrap();
+    store
+        .upsert("plain", "a-fact", vector, row(json!({})))
+        .await
+        .unwrap();
+    assert!(store.is_registered_namespace("Probe").await.unwrap());
+    for name in ["probe", "plain", "absent", "Pro'be"] {
+        assert!(
+            !store.is_registered_namespace(name).await.unwrap(),
+            "{name}"
+        );
+    }
+    // The exact name takes one read. The other spellings still go through the
+    // list of namespaces.
+    store
+        .read_attempts
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let reads = Arc::clone(&store.read_attempts);
+    let store: Arc<dyn VectorStore> = Arc::new(store);
+    for (asked, stored) in [("Probe", "Probe"), ("probe", "Probe"), ("PLAIN", "plain")] {
+        assert_eq!(
+            crate::server::resolve_namespace(&store, asked).await,
+            stored
+        );
+        let expected = if asked == stored && stored == "Probe" {
+            1
+        } else {
+            2
+        };
+        let taken = reads.swap(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(taken, expected, "{asked}");
+    }
+
+    // A refused first read proves nothing: the list still finds the name.
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let held = VectorStore::as_any(store.as_ref())
+        .downcast_ref::<LadybugStore>()
+        .unwrap()
+        .hold_turn_for_tests()
+        .await;
+    let both = async {
+        tokio::join!(crate::server::resolve_namespace(&store, "probe"), async {
+            while reads.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            drop(held);
+        })
+    };
+    let (resolved, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+        .await
+        .expect("the list was never asked");
+    assert_eq!(resolved, "Probe");
 }
 
 #[tokio::test]

@@ -1508,6 +1508,23 @@ impl VectorStore for LadybugStore {
         .await
     }
 
+    async fn is_registered_namespace(&self, namespace: &str) -> Result<bool> {
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id",
+            crate::registry::registry_row_id(namespace),
+            escape_ladybug_string(namespace)
+        );
+        self.with_conn(move |conn| {
+            Ok(conn
+                .query(&query)?
+                .next()
+                .map(|row| row.row_result())
+                .transpose()?
+                .is_some())
+        })
+        .await
+    }
+
     async fn list_namespaces(&self) -> Result<Vec<String>> {
         self.with_conn(move |conn| {
             let query = "MATCH (m:Memory) RETURN DISTINCT m.namespace AS ns;";

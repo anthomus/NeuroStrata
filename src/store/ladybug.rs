@@ -224,10 +224,11 @@ pub struct LadybugStore {
     ///
     /// The census used to cost one query per 128 hit ids, so the total work
     /// grew with the pre-limit hit count. It is folded into the candidate
-    /// queries now -- every hit comes back with its own fan-out -- and the
-    /// metadata fallback reads its fan-out in one query, so this counter is
-    /// the metric that shows it: it does not grow with the number of hits a
-    /// file has.
+    /// queries now -- every hit comes back with the ids of its own fan-out --
+    /// and the metadata fallback reads its links in one query. The linked rows
+    /// are then read by key, `KEY_READ_BATCH` at a time. This counter covers
+    /// the fallback's query and those reads: it grows with the distinct rows
+    /// linked, not with the number of hits a file has.
     census_reads: Arc<std::sync::atomic::AtomicU64>,
     /// The most recent open-time row-identity audit (#409). `None` until the
     /// first successful `init` runs it.
@@ -615,6 +616,8 @@ use self::migration::recover_interrupted_publications;
 #[cfg(test)]
 use self::files::CensusTarget;
 #[cfg(test)]
+use self::files::EdgeRows;
+#[cfg(test)]
 use self::files::LINKED_FILES_ID_BATCH;
 pub use self::files::MultiFormMemoryRetrieval;
 #[cfg(test)]
@@ -655,7 +658,12 @@ pub(crate) use self::lexical::search_lexical_paged;
 #[cfg(test)]
 use self::lexical::take_lexical_row;
 pub use self::search::CallerScope;
+#[cfg(test)]
+use self::search::EXACT_NAME_READ_FAILS;
 pub use self::search::HybridDomainSearchRequest;
+#[cfg(test)]
+use self::search::KEY_READ_BATCH;
+use self::search::LISTED_ROWS_BY_KEY;
 #[cfg(test)]
 use self::search::PREFILTER_SCAN_CAP;
 use self::search::STRUCTURAL_MEMORY_TYPES;
@@ -669,10 +677,13 @@ use self::search::dot_product;
 #[cfg(test)]
 pub use self::search::exact_dot_scores;
 #[cfg(test)]
+use self::search::exact_name_candidates;
+#[cfg(test)]
 use self::search::finalize_prefilter;
 use self::search::is_archived;
 use self::search::is_mesh_conflicting;
 use self::search::is_registry_row;
+use self::search::key_read_batches;
 #[cfg(test)]
 use self::search::prefilter_query;
 #[cfg(test)]
@@ -681,6 +692,7 @@ use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
+use self::search::rows_where;
 use self::search::search_inner;
 #[cfg(test)]
 use self::search::search_inner_with_prefilter;
