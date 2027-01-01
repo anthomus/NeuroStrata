@@ -22883,6 +22883,49 @@ mod tests {
         }
     }
 
+    /// Following the busy-keyword hint works: the named mode without the
+    /// refused call's snapshot and offset returns the row, and keeping the
+    /// stale snapshot is refused.
+    #[tokio::test]
+    async fn the_busy_keyword_hint_leads_to_a_working_retry() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.init("probe").await.expect("init");
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        mock.upsert("probe", "r1", vector, payload("always use podman"))
+            .await
+            .expect("seed the rule");
+        mock.set_keyword_busy(Some("lexical"));
+        mock.serve_lexical(false);
+        let refused = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid",
+                "snapshot": "expired", "offset": 5}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(
+            refused.contains(&keyword_matches_missing("lexical")),
+            "hint given: {refused}"
+        );
+        mock.set_keyword_busy(None);
+        mock.serve_lexical(true);
+        let retry = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "lexical"}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(retry.contains("r1"), "retry as the hint says: {retry}");
+        let stale = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "lexical",
+                "snapshot": "expired"}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(stale.contains("SNAPSHOT"), "stale snapshot kept: {stale}");
+    }
+
     /// A scan cut short and refused keyword reads are both said, in that
     /// order, before the search contract, whether or not rows come back.
     #[tokio::test]
