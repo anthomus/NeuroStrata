@@ -2667,32 +2667,35 @@ fn leave_out_delivered_rulings(
 }
 
 /// Sent in place of `auto_retrieved_context` and `subagent_prompt_injection`
-/// when this context already got them for the task.
-const CONTEXT_ALREADY_DELIVERED_NOTE: &str = "auto_retrieved_context and subagent_prompt_injection are unchanged since this task's earlier claim in this context and were left out. For the subagent block again, call neurostrata_task_list with id and query set to this task's id, status in_progress, include_prompt_injection: true.";
+/// when the reply leaves them out: a claim again in the same context, or a
+/// repeat by the holder (the claim already held, as after a lost reply).
+const CONTEXT_ALREADY_DELIVERED_NOTE: &str = "This reply leaves out auto_retrieved_context and subagent_prompt_injection, sent with an earlier claim of this task. To get both, claim it again with stateless: true.";
 
 /// Sent beside `task_decisions_already_delivered`.
 const DECISIONS_ALREADY_DELIVERED_NOTE: &str =
     "Sent earlier in this context; read one again with neurostrata_get_memory.";
 
-/// The ledger key a claim reply records when it carries the task's context,
-/// keyed on its `subagent_prompt_injection` (the goal, the Golden Rules whole
-/// and the related-memory lines), so a later claim of the task in the same
-/// context can leave both out only while that block is unchanged. The `@`
-/// and `/` keep it out of the memory-id space (`[A-Za-z0-9._:-]`).
-fn claim_context_key(task_id: &str, block: &str) -> String {
-    crate::context::delivered::delivery_key(&format!("@claim-context/{task_id}"), block)
+/// The ledger key a claim reply records when it carries the task's context.
+/// Its content is the `subagent_prompt_injection` (the goal, the Golden Rules
+/// whole and the related-memory lines) and the context's `related_edges` and
+/// `next_hop_calls`, so a later claim of the task in the same context leaves
+/// the context out only while all of it is unchanged. The `@` and `/` keep it
+/// out of the memory-id space (`[A-Za-z0-9._:-]`).
+fn claim_context_key(task_id: &str, block: &str, context: &Value) -> String {
+    let content = format!(
+        "{block}\n{}\n{}",
+        context["related_edges"], context["next_hop_calls"]
+    );
+    crate::context::delivered::delivery_key(&format!("@claim-context/{task_id}"), &content)
 }
 
-/// Whether the claim's context was built from a failed or cut read: the
-/// Golden Rules read failed, the graph expansion failed, rules were omitted
-/// for budget, or the related memories could not be loaded or checked. Such
-/// a context is never recorded as delivered, so a healthy claim sends it.
-fn claim_context_degraded(context: &Value, block: &str) -> bool {
-    context.get("golden_rules_read_failure").is_some()
-        || context.get("golden_rules_omitted").is_some()
-        || !context["expansion_error"].is_null()
-        || block.contains(TASK_BLOCK_SEARCH_FAILED_LINE.trim())
-        || block.contains(TASK_BLOCK_UNCHECKED_LINE.trim())
+/// Whether a claim uses the lost-reply protocol (`request_id`, `pending`,
+/// `settled` or `forget_request`): such a claim always gets the whole reply,
+/// so a replayed or given-back request never depends on a short one.
+fn uses_lost_reply_protocol(args: &Value) -> bool {
+    ["request_id", "pending", "settled", "forget_request"]
+        .iter()
+        .any(|key| args.get(*key).is_some_and(|v| !v.is_null()))
 }
 
 /// Leaves out of a claim reply each task decision the context already holds,
@@ -7541,6 +7544,33 @@ pub async fn build_task_graph_context_with_delivery_for_principal(
     )>,
     principal: &str,
 ) -> (Value, String) {
+    let (context, prompt, _) = task_graph_context_noting_degraded(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        delivered_scope,
+        principal,
+    )
+    .await;
+    (context, prompt)
+}
+
+/// As [`build_task_graph_context_with_delivery_for_principal`], plus whether
+/// the context was degraded (see [`build_task_graph_context_with_rules`]).
+async fn task_graph_context_noting_degraded(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+    principal: &str,
+) -> (Value, String, bool) {
     let (golden_rules, read_failure) =
         collect_golden_rules_for_principal_noting_failure(store, namespace, None, principal).await;
     build_task_graph_context_with_rules(
@@ -7570,7 +7600,7 @@ pub async fn build_task_graph_context_public(
 ) -> (Value, String) {
     let (golden_rules, read_failure) =
         collect_golden_rules_public_noting_failure(store, namespace, None).await;
-    build_task_graph_context_with_rules(
+    let (context, prompt, _) = build_task_graph_context_with_rules(
         store,
         namespace,
         task_id,
@@ -7583,7 +7613,8 @@ pub async fn build_task_graph_context_public(
             read_failure: read_failure.as_deref(),
         },
     )
-    .await
+    .await;
+    (context, prompt)
 }
 
 /// As [`build_task_graph_context_with_delivery`], but the Golden Rules were
@@ -7600,7 +7631,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     // The rules already read, and the line naming a failed read, if any.
     (golden_rules, read_failure): (&[SearchResult], Option<&str>),
 ) -> (Value, String) {
-    build_task_graph_context_with_rules(
+    let (context, prompt, _) = build_task_graph_context_with_rules(
         store,
         namespace,
         task_id,
@@ -7613,7 +7644,8 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
             read_failure,
         },
     )
-    .await
+    .await;
+    (context, prompt)
 }
 
 /// Golden rules already read for this block plus the visibility a row must
@@ -7625,6 +7657,10 @@ struct TaskContextRules<'a> {
     read_failure: Option<&'a str>,
 }
 
+/// The context and the subagent block, plus whether any read behind them
+/// failed or was cut: the Golden Rules read, a search round, the graph
+/// expansion, an edge's visibility lookup, or rules left out for budget. A
+/// claim never counts such a context as delivered.
 async fn build_task_graph_context_with_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -7636,7 +7672,8 @@ async fn build_task_graph_context_with_rules(
         &crate::context::delivered::SessionScope,
     )>,
     rules: TaskContextRules<'_>,
-) -> (Value, String) {
+) -> (Value, String, bool) {
+    let mut degraded = rules.read_failure.is_some();
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
@@ -7746,6 +7783,7 @@ async fn build_task_graph_context_with_rules(
                     kept = eligible_hits.len(),
                     "task context search round failed"
                 );
+                degraded = true;
                 if eligible_hits.is_empty() {
                     golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
                 }
@@ -8063,7 +8101,10 @@ async fn build_task_graph_context_with_rules(
                     .map(|(id, _)| id)
                     .collect(),
             ),
-            Err(_) => None,
+            Err(_) => {
+                degraded = true;
+                None
+            }
         };
         related_edges.retain(|e| {
             [e.get("source"), e.get("target")]
@@ -8091,6 +8132,7 @@ async fn build_task_graph_context_with_rules(
         next_hop_calls.push(crate::task::routing::next_action(&trigger, &lookup_ids));
     }
 
+    degraded |= expansion_error.is_some() || !omitted_golden_ids.is_empty();
     let expansion_error_value = expansion_error.map(Value::String).unwrap_or(Value::Null);
 
     let mut auto_retrieved_context = json!({
@@ -8194,7 +8236,7 @@ async fn build_task_graph_context_with_rules(
             None => break candidate,
         }
     };
-    (auto_retrieved_context, subagent_prompt)
+    (auto_retrieved_context, subagent_prompt, degraded)
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
@@ -8454,44 +8496,6 @@ pub(crate) fn take_task_claim_after_decisions_hook() -> Option<TaskHook> {
     take_task_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOKS)
 }
 
-/// The ledger keys a context row records when a reply sends it.
-fn context_row_keys(row: &Value, full_rows: bool) -> Vec<String> {
-    use crate::context::delivered::delivery_key;
-    let field = |key: &str| row[key].as_str().unwrap_or_default().to_string();
-    let id = field("id");
-    // Mode-independent identity: a short delivery holds the same memory in
-    // full mode, and a metadata change misses.
-    let mut keys = vec![delivery_key(&id, &metadata_fingerprint(row))];
-    // The text alone is what a file touch keys a memory on, so a rule sent
-    // whole here is not sent again there. An empty snippet is no text: its
-    // key would be the same constant for every snippet-less row of one id.
-    let snippet = field("snippet");
-    if !snippet.is_empty() {
-        keys.push(delivery_key(&id, &snippet));
-    }
-    // A full row supersets the short form, so both are recorded; only the
-    // short form is recorded for a short delivery.
-    keys.push(delivery_key(&id, &short_row_text(row)));
-    if full_rows {
-        keys.push(delivery_key(&id, &full_row_text(row)));
-    }
-    keys
-}
-
-/// The keys of every memory row in `context`, as a reply that sent them all
-/// records them: a short claim reply records them again, so a replayed
-/// request id (whose earlier record is given back first) keeps them.
-fn all_context_row_keys(context: &Value) -> Vec<String> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    CONTEXT_MEMORY_LISTS
-        .iter()
-        .filter_map(|list| context[*list].as_array())
-        .flatten()
-        .filter(|row| seen.insert(row["id"].as_str().unwrap_or_default()))
-        .flat_map(|row| context_row_keys(row, false))
-        .collect()
-}
-
 fn leave_out_delivered(
     context: &mut Value,
     full_rows: bool,
@@ -8530,7 +8534,24 @@ fn leave_out_delivered(
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             for row in rows.iter() {
-                keys.extend(context_row_keys(row, full_rows));
+                let id = field(row, "id");
+                // Mode-independent identity: a short delivery holds the same
+                // memory in full mode, and a metadata change misses.
+                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
+                // The text alone is what a file touch keys a memory on, so a
+                // rule sent whole here is not sent again there. An empty
+                // snippet is no text: its key would be the same constant for
+                // every snippet-less row of one id.
+                let snippet = field(row, "snippet");
+                if !snippet.is_empty() {
+                    keys.push(delivery_key(&id, &snippet));
+                }
+                // A full row supersets the short form, so both are recorded;
+                // only the short form is recorded for a short delivery.
+                keys.push(delivery_key(&id, &short_row_text(row)));
+                if full_rows {
+                    keys.push(delivery_key(&id, &full_row_text(row)));
+                }
             }
         }
     }
@@ -11208,6 +11229,29 @@ pub async fn task_claim_with_delivery(
             // newly tied ruling is not in the context ledger, so it is
             // still sent. A read: other claims need not wait for it.
             drop(_claim_guard);
+            // The holder has the context from its first claim, unless that
+            // reply was lost: stateless: true brings both fields back here,
+            // built as a fresh claim builds them but recording nothing.
+            if args.get("stateless").and_then(Value::as_bool) == Some(true) {
+                let (context, prompt) = build_task_graph_context_with_delivery_for_principal(
+                    &store,
+                    &namespace,
+                    &id,
+                    &vector,
+                    &task.payload,
+                    None,
+                    // The request's principal, as the fresh claim path reads
+                    // it (`principal` here is the authenticated one).
+                    &crate::server::resolve_request_principal(
+                        args.get("principal").and_then(Value::as_str),
+                    ),
+                )
+                .await;
+                body["auto_retrieved_context"] = context;
+                body["subagent_prompt_injection"] = json!(prompt);
+            } else {
+                body["context_already_delivered"] = json!(CONTEXT_ALREADY_DELIVERED_NOTE);
+            }
             add_task_decisions(&mut body, &store, &namespace, &id, reply_principal).await;
             add_related_rulings(&mut body, &store, &namespace, &id, reply_principal).await;
             // The same once-per-context rule as task_get: a ruling already
@@ -11240,7 +11284,7 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery_for_principal(
+    let (mut hits_json, subagent_prompt, context_degraded) = task_graph_context_noting_degraded(
         &store,
         &namespace,
         &id,
@@ -11386,8 +11430,7 @@ pub async fn task_claim_with_delivery(
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
     // Read before planning rewrites the context.
-    let context_key = claim_context_key(&id, &subagent_prompt);
-    let context_degraded = claim_context_degraded(&hits_json, &subagent_prompt);
+    let context_key = claim_context_key(&id, &subagent_prompt, &hits_json);
     // A fresh claim is the crash-recovery read: the handoff whole, the latest
     // notes, and one line on reading older ones in pages with task_get.
     let mut reply = json!({
@@ -11437,25 +11480,24 @@ pub async fn task_claim_with_delivery(
     // already delivered. Kept so a refused record below can put them back.
     let rulings_before = ruling_sections(&reply);
     // This context already got this very context from an earlier claim of
-    // the task (a claim again after its own release, say): the same block
+    // the task (a claim again after its own release, say): the same context
     // was recorded, the plan found no memory or Golden Rule it still lacks,
-    // the read was whole and short rows were asked for. The reply then
-    // leaves the context out.
+    // the read was whole, short rows were asked for, and the claim is a
+    // plain one, not part of the lost-reply protocol. The reply then leaves
+    // the context out.
     let mut context_held = !stale_epoch
         && !full_rows
         && !context_degraded
+        && !uses_lost_reply_protocol(&args)
         && keys.as_ref().is_some_and(Vec::is_empty)
         && reply_scope
             .as_ref()
             .is_some_and(|rc| delivered.is_delivered(&rc.scope, &context_key));
     if !stale_epoch {
         if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
-            // Recorded on the short reply too, with the rows it holds, so a
-            // replayed request id keeps the receipt it is judged against.
-            if context_held {
-                keys.extend(all_context_row_keys(&full_context_snapshot));
-            }
-            if !context_degraded {
+            // Only a reply that sends the context records it, and only a
+            // whole one.
+            if !context_held && !context_degraded {
                 keys.push(context_key.clone());
             }
             keys.extend(leave_out_delivered_rulings(
@@ -48904,8 +48946,6 @@ mod tests {
         assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
         release_for_real_claim(&store, &task_id).await;
         let settled = once_call(&store, &ledger, Some(&task_id), main).await;
-        // Full rows are asked for, so the context is never left out whole
-        // (neurostrata-x6jw): its rows are held one by one.
         assert_eq!(
             sent_and_held(&settled),
             (vec![], BOTH.to_vec()),
@@ -48960,12 +49000,10 @@ mod tests {
             json!({"session_id":"s1","settled":["r1","r2"],"request_id":"r3"}),
         )
         .await;
-        // Settled, the first claim's context counts as held: this claim of
-        // the same task leaves it out whole (neurostrata-x6jw).
-        assert!(
-            settled.get("auto_retrieved_context").is_none()
-                && settled["context_already_delivered"].is_string(),
-            "settled pending keys must not be resent: {settled}"
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "settled pending keys must not be resent"
         );
     }
 

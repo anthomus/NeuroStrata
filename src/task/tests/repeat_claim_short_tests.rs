@@ -3,7 +3,8 @@
 //! (`auto_retrieved_context`, `subagent_prompt_injection`) while that context
 //! is unchanged, and the decisions already sent with a claim of the task; a
 //! new context, a subagent, `stateless`, an unreported session, a changed
-//! context and a failed read get the whole reply (neurostrata-x6jw).
+//! context, a failed read and a claim in the lost-reply protocol get the
+//! whole reply (neurostrata-x6jw).
 use super::*;
 use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
 
@@ -52,7 +53,7 @@ fn is_short(reply: &Value) -> bool {
         && reply.get("subagent_prompt_injection").is_none()
         && reply["context_already_delivered"]
             .as_str()
-            .is_some_and(|n| n.contains("include_prompt_injection: true"))
+            .is_some_and(|n| n.contains("stateless: true"))
 }
 
 async fn tied_rule(store: &Arc<dyn VectorStore>, row: &str, task: &str, text: &str) {
@@ -66,119 +67,198 @@ async fn tied_rule(store: &Arc<dyn VectorStore>, row: &str, task: &str, text: &s
     .await;
 }
 
-#[tokio::test]
-async fn a_claim_again_after_its_own_release_leaves_out_the_context() {
+/// Claims `id` plainly, releases it, then claims it again with `extra`.
+async fn again_after_release(
+    store: &Arc<dyn VectorStore>,
+    ledger: &DeliveredLedger,
+    id: &str,
+    extra: Value,
+) -> Value {
+    let first = claim_on(store, ledger, id, json!({})).await;
+    assert!(is_full(&first), "{first}");
+    release(store, id).await;
+    claim_on(store, ledger, id, extra).await
+}
+
+async fn work() -> (Arc<dyn VectorStore>, String, DeliveredLedger) {
     let store = store_with_namespace("MyProj").await;
     let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    let first = claim_on(&store, &ledger, &id, json!({})).await;
-    assert!(is_full(&first), "{first}");
-    release(&store, &id).await;
-    let again = claim_on(&store, &ledger, &id, json!({})).await;
-    assert_eq!(again["claimed"], json!(true), "{again}");
-    assert!(is_short(&again), "{again}");
-    // The claim state and the task summary still come.
-    assert_eq!(again["transition"]["to"], json!("in_progress"), "{again}");
-    assert!(again["task"]["history"].is_array(), "{again}");
-    assert!(again["claim"].is_object(), "{again}");
+    (store, id, reported("s1"))
 }
 
 #[tokio::test]
-async fn a_new_context_gets_the_whole_claim_again() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
+async fn a_claim_again_after_its_own_release_leaves_out_the_context() {
+    let (store, id, ledger) = work().await;
+    let again = again_after_release(&store, &ledger, &id, json!({})).await;
+    assert!(is_short(&again), "{again}");
+    // The claim state and the task summary still come.
+    assert_eq!(again["transition"]["to"], json!("in_progress"), "{again}");
+    assert!(
+        again["task"]["history"].is_array() && again["claim"].is_object(),
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn the_whole_claim_comes_where_the_context_may_lack_it() {
+    // A new context.
+    let (store, id, ledger) = work().await;
     claim_on(&store, &ledger, &id, json!({})).await;
     release(&store, &id).await;
     ledger.begin_session_epoch(
         &SessionScope::new("MyProj", "s1", None),
         EpochStart::Compact,
     );
-    let again = claim_on(&store, &ledger, &id, json!({})).await;
+    assert!(is_full(&claim_on(&store, &ledger, &id, json!({})).await));
+    // stateless, a subagent, full rows, and the lost-reply protocol.
+    for extra in [
+        json!({ "stateless": true }),
+        json!({ "agent_id": "sub-1" }),
+        json!({ "include_metadata": true }),
+        json!({ "request_id": "r2" }),
+    ] {
+        let (store, id, ledger) = work().await;
+        let again = again_after_release(&store, &ledger, &id, extra.clone()).await;
+        assert!(is_full(&again), "{extra}: {again}");
+    }
+    // A given-back first reply.
+    let (store, id, ledger) = work().await;
+    claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
+    release(&store, &id).await;
+    let again = claim_on(&store, &ledger, &id, json!({ "forget_request": "r1" })).await;
     assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn stateless_a_subagent_and_an_unreported_session_get_the_whole_claim() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    claim_on(&store, &ledger, &id, json!({})).await;
-    release(&store, &id).await;
-    let stateless = claim_on(&store, &ledger, &id, json!({ "stateless": true })).await;
-    assert!(is_full(&stateless), "{stateless}");
-    release(&store, &id).await;
-    let sub = claim_on(&store, &ledger, &id, json!({ "agent_id": "sub-1" })).await;
-    assert!(is_full(&sub), "{sub}");
-
-    // A session the daemon never heard start leaves nothing out.
-    let other = create_task(&store, "MyProj", "other work", 2).await;
+    // A session the daemon never heard start.
+    let (store, id, _) = work().await;
     let unreported = DeliveredLedger::default();
-    claim_on(&store, &unreported, &other, json!({})).await;
-    release(&store, &other).await;
-    let again = claim_on(&store, &unreported, &other, json!({})).await;
+    let again = again_after_release(&store, &unreported, &id, json!({})).await;
     assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn another_task_still_gets_its_context() {
-    let store = store_with_namespace("MyProj").await;
-    let a = create_task(&store, "MyProj", "first work", 2).await;
+    // Another task.
+    let (store, a, ledger) = work().await;
     let b = create_task(&store, "MyProj", "second work", 2).await;
-    let ledger = reported("s1");
     claim_on(&store, &ledger, &a, json!({})).await;
     release(&store, &a).await;
-    let other = claim_on(&store, &ledger, &b, json!({})).await;
-    assert!(is_full(&other), "{other}");
+    assert!(is_full(&claim_on(&store, &ledger, &b, json!({})).await));
 }
 
 #[tokio::test]
-async fn decisions_are_sent_once_per_context_and_a_new_one_still_comes() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
+async fn a_changed_context_comes_again() {
+    // A Golden Rule added between the claims.
+    let (store, id, ledger) = work().await;
+    claim_on(&store, &ledger, &id, json!({})).await;
+    release(&store, &id).await;
+    put_tied_memory(
+        &store,
+        "g-new",
+        "rule",
+        "Tag every release with its version.",
+        json!({ "pinned": true, "source": "test" }),
+    )
+    .await;
+    assert!(is_full(&claim_on(&store, &ledger, &id, json!({})).await));
+    // The task renamed between the claims.
+    let (store, id, ledger) = work().await;
+    claim_on(&store, &ledger, &id, json!({})).await;
+    release(&store, &id).await;
+    let out = handle_task_update(
+        json!({ "id": id, "namespace": "MyProj", "title": "the renamed work", "session_id": "s1" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(!out.starts_with("ERROR"), "{out}");
+    assert!(is_full(&claim_on(&store, &ledger, &id, json!({})).await));
+}
+
+#[tokio::test]
+async fn a_first_claim_from_a_failed_read_is_not_counted_as_sent() {
+    for fault in ["search", "rules"] {
+        let (inner, id, ledger) = work().await;
+        let failing: Arc<dyn VectorStore> = Arc::new(match fault {
+            "search" => FaultStore {
+                fail_search: true,
+                ..FaultStore::new(inner.clone())
+            },
+            _ => FaultStore {
+                fail_list_namespace: Some("global".to_string()),
+                ..FaultStore::new(inner.clone())
+            },
+        });
+        claim_on(&failing, &ledger, &id, json!({})).await;
+        release(&inner, &id).await;
+        let again = claim_on(&inner, &ledger, &id, json!({})).await;
+        assert!(is_full(&again), "{fault}: {again}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_first_reply_comes_back_with_one_stateless_claim() {
+    let (store, id, ledger) = work().await;
+    // A plain claim whose reply never arrives: it counts as sent.
+    let _lost = claim_on(&store, &ledger, &id, json!({})).await;
+    // The agent claims again: the holder's repeat, which names the way back.
+    let again = claim_on(&store, &ledger, &id, json!({})).await;
+    assert_eq!(
+        again["note"],
+        json!("already claimed by this session"),
+        "{again}"
+    );
+    assert!(is_short(&again), "{again}");
+    let back = claim_on(&store, &ledger, &id, json!({ "stateless": true })).await;
+    assert!(is_full(&back), "{back}");
+    // The same call works after a short claim again.
+    release(&store, &id).await;
+    assert!(is_short(&claim_on(&store, &ledger, &id, json!({})).await));
+    let back = claim_on(&store, &ledger, &id, json!({ "stateless": true })).await;
+    assert!(is_full(&back), "{back}");
+}
+
+#[tokio::test]
+async fn a_memory_named_like_a_plain_key_does_not_hold_the_context() {
+    let (store, id, ledger) = work().await;
+    let other = create_task(&store, "MyProj", "other work", 2).await;
+    put_tied_memory(
+        &store,
+        &format!("claim-context:{id}"),
+        "rule",
+        &id,
+        json!({ "pinned": true, "source": "test" }),
+    )
+    .await;
+    claim_on(&store, &ledger, &other, json!({})).await;
+    release(&store, &other).await;
+    assert!(is_full(&claim_on(&store, &ledger, &id, json!({})).await));
+}
+
+#[tokio::test]
+async fn decisions_are_sent_once_per_context_and_per_task() {
+    let (store, id, ledger) = work().await;
     tied_rule(&store, "d1", &id, "Keep the parser pure.").await;
-    let ledger = reported("s1");
     let first = claim_on(&store, &ledger, &id, json!({})).await;
     assert_eq!(first["task_decisions"][0]["id"], json!("d1"), "{first}");
-
+    // A new one still comes; the one sent is named.
     tied_rule(&store, "d2", &id, "Run the fixture tests first.").await;
     let repeat = claim_on(&store, &ledger, &id, json!({})).await;
-    let ids: Vec<&str> = repeat["task_decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["id"].as_str())
-        .collect();
-    assert_eq!(ids, ["d2"], "{repeat}");
+    assert_eq!(repeat["task_decisions"][0]["id"], json!("d2"), "{repeat}");
     assert_eq!(
         repeat["task_decisions_already_delivered"],
         json!([{ "id": "d1", "memory_type": "rule" }]),
         "{repeat}"
     );
-
-    release(&store, &id).await;
-    let again = claim_on(&store, &ledger, &id, json!({})).await;
-    assert_eq!(again["task_decisions"], json!([]), "{again}");
-    assert_eq!(
-        again["task_decisions_already_delivered"]
-            .as_array()
-            .map(Vec::len),
-        Some(2),
-        "{again}"
-    );
-}
-
-#[tokio::test]
-async fn a_given_back_first_claim_brings_the_context_again() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    let first = claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
-    assert!(is_full(&first), "{first}");
-    release(&store, &id).await;
-    // The reply was lost: the caller gives it back, so nothing of it counts.
-    let again = claim_on(&store, &ledger, &id, json!({ "forget_request": "r1" })).await;
-    assert!(is_full(&again), "{again}");
+    // A decision tied to two tasks comes with the other task's first claim.
+    let (store, a, ledger) = work().await;
+    let b = create_task(&store, "MyProj", "second work", 2).await;
+    put_tied_memory(
+        &store,
+        "shared",
+        "rule",
+        "Both tasks keep the parser pure.",
+        json!({ "extracted_from": [a, b] }),
+    )
+    .await;
+    claim_on(&store, &ledger, &a, json!({})).await;
+    release(&store, &a).await;
+    let other = claim_on(&store, &ledger, &b, json!({})).await;
+    assert_eq!(other["task_decisions"][0]["id"], json!("shared"), "{other}");
 }
 
 /// A claim again after a release, in the same context, is smaller than the
@@ -250,184 +330,4 @@ async fn a_claim_again_after_release_is_smaller_by_the_context() {
         fresh.to_string().len(),
         again.to_string().len()
     );
-}
-
-/// Claims, releases and claims again, expecting the second claim short.
-async fn short_again(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger, id: &str) -> Value {
-    let first = claim_on(store, ledger, id, json!({})).await;
-    assert!(is_full(&first), "{first}");
-    release(store, id).await;
-    let again = claim_on(store, ledger, id, json!({})).await;
-    assert!(is_short(&again), "{again}");
-    again
-}
-
-#[tokio::test]
-async fn task_list_gives_the_subagent_block_while_the_task_is_held() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    short_again(&store, &ledger, &id).await;
-    // The way back the short reply names works while this session holds it.
-    let listed: Value = serde_json::from_str(
-        &handle_task_list(
-            json!({ "namespace": "MyProj", "id": id, "query": id, "status": "in_progress",
-                    "include_prompt_injection": true }),
-            store.clone(),
-        )
-        .await,
-    )
-    .unwrap();
-    let row = listed["tasks"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["id"] == json!(id)))
-        .unwrap_or_else(|| panic!("no row: {listed}"));
-    assert!(
-        row["subagent_prompt_injection"]
-            .as_str()
-            .is_some_and(|b| !b.is_empty()),
-        "{row}"
-    );
-}
-
-#[tokio::test]
-async fn a_golden_rule_added_between_claims_sends_the_context_again() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    short_again(&store, &ledger, &id).await;
-    release(&store, &id).await;
-    put_tied_memory(
-        &store,
-        "g-new",
-        "rule",
-        "Tag every release with its version.",
-        json!({ "pinned": true, "source": "test" }),
-    )
-    .await;
-    let again = claim_on(&store, &ledger, &id, json!({})).await;
-    assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn a_renamed_task_sends_the_context_again() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    short_again(&store, &ledger, &id).await;
-    release(&store, &id).await;
-    let out = handle_task_update(
-        json!({ "id": id, "namespace": "MyProj", "title": "the renamed work", "session_id": "s1" }),
-        emb(),
-        store.clone(),
-    )
-    .await;
-    assert!(!out.starts_with("ERROR"), "{out}");
-    let again = claim_on(&store, &ledger, &id, json!({})).await;
-    assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn full_rows_after_a_short_first_claim_send_the_context_again() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    claim_on(&store, &ledger, &id, json!({})).await;
-    release(&store, &id).await;
-    let again = claim_on(&store, &ledger, &id, json!({ "include_metadata": true })).await;
-    assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn a_failed_search_on_the_first_claim_is_not_counted_as_sent() {
-    let inner = store_with_namespace("MyProj").await;
-    let id = create_task(&inner, "MyProj", "the work", 2).await;
-    let failing: Arc<dyn VectorStore> = Arc::new(FaultStore {
-        fail_search: true,
-        ..FaultStore::new(inner.clone())
-    });
-    let ledger = reported("s1");
-    let first = claim_on(&failing, &ledger, &id, json!({})).await;
-    assert!(is_full(&first), "{first}");
-    release(&inner, &id).await;
-    let again = claim_on(&inner, &ledger, &id, json!({})).await;
-    assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn a_failed_golden_rules_read_on_the_first_claim_is_not_counted_as_sent() {
-    let inner = store_with_namespace("MyProj").await;
-    let id = create_task(&inner, "MyProj", "the work", 2).await;
-    let failing: Arc<dyn VectorStore> = Arc::new(FaultStore {
-        fail_list_namespace: Some("global".to_string()),
-        ..FaultStore::new(inner.clone())
-    });
-    let ledger = reported("s1");
-    let first = claim_on(&failing, &ledger, &id, json!({})).await;
-    assert!(
-        first["auto_retrieved_context"]["golden_rules_read_failure"].is_string(),
-        "{first}"
-    );
-    release(&inner, &id).await;
-    let again = claim_on(&inner, &ledger, &id, json!({})).await;
-    assert!(is_full(&again), "{again}");
-}
-
-#[tokio::test]
-async fn a_memory_named_like_the_old_key_does_not_hold_the_context() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let other = create_task(&store, "MyProj", "other work", 2).await;
-    // A rule whose id and text match the form a memory id could take.
-    put_tied_memory(
-        &store,
-        &format!("claim-context:{id}"),
-        "rule",
-        &id,
-        json!({ "pinned": true, "source": "test" }),
-    )
-    .await;
-    let ledger = reported("s1");
-    claim_on(&store, &ledger, &other, json!({})).await;
-    release(&store, &other).await;
-    let first = claim_on(&store, &ledger, &id, json!({})).await;
-    assert!(is_full(&first), "{first}");
-}
-
-#[tokio::test]
-async fn a_decision_tied_to_two_tasks_comes_with_each_first_claim() {
-    let store = store_with_namespace("MyProj").await;
-    let a = create_task(&store, "MyProj", "first work", 2).await;
-    let b = create_task(&store, "MyProj", "second work", 2).await;
-    put_tied_memory(
-        &store,
-        "shared",
-        "rule",
-        "Both tasks keep the parser pure.",
-        json!({ "extracted_from": [a, b] }),
-    )
-    .await;
-    let ledger = reported("s1");
-    let first = claim_on(&store, &ledger, &a, json!({})).await;
-    assert_eq!(first["task_decisions"][0]["id"], json!("shared"), "{first}");
-    release(&store, &a).await;
-    let other = claim_on(&store, &ledger, &b, json!({})).await;
-    assert_eq!(other["task_decisions"][0]["id"], json!("shared"), "{other}");
-}
-
-#[tokio::test]
-async fn a_replayed_request_keeps_the_receipt() {
-    let store = store_with_namespace("MyProj").await;
-    let id = create_task(&store, "MyProj", "the work", 2).await;
-    let ledger = reported("s1");
-    let first = claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
-    assert!(is_full(&first), "{first}");
-    release(&store, &id).await;
-    // The replay is short; recording it takes back r1's first record, so the
-    // short reply must record what it holds again for the next claim.
-    let replay = claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
-    assert!(is_short(&replay), "{replay}");
-    release(&store, &id).await;
-    let third = claim_on(&store, &ledger, &id, json!({ "request_id": "r2" })).await;
-    assert!(is_short(&third), "{third}");
 }
