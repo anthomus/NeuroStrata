@@ -741,6 +741,7 @@ async fn interrupted_start(f: &Fixture, principal: &str, now: i64) {
 /// written again.
 #[tokio::test]
 async fn a_repeated_start_writes_the_session_file_the_first_one_did_not() {
+    super::super::super::tests::ensure_test_credential_tokens();
     let f = fixture().await;
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;

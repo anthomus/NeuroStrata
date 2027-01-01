@@ -2833,6 +2833,7 @@ async fn a_revive_does_not_recreate_a_removed_worktree() {
 /// written again.
 #[tokio::test]
 async fn a_repeated_start_signs_the_start_folder_for_a_claim_in_another_worktree() {
+    ensure_test_credential_tokens();
     let f = fixture().await;
     let wt = side_worktree(&f);
     seed(&f.store, "t-wt", ("ses-a", None), &wt, NOW).await;

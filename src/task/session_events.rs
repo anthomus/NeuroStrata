@@ -1935,7 +1935,10 @@ fn live_claim_wedges_start(task: &Task, root_str: &str) -> bool {
 /// other folders, once each, whose session files may still name `old`.
 /// The folder is the moved claim's own. A claim the reporter may not sign
 /// for moves too but is in neither list, so no session file is written
-/// for it. Subagents'
+/// for it. A start sent again after an earlier send moved the claims
+/// (`already_handed_over`) writes nothing to those tasks, adds no `did`
+/// entry, and returns them the same way so their session files are written.
+/// Subagents'
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
