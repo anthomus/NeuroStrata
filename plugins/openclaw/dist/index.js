@@ -9008,6 +9008,51 @@ function collectSubagentPromptTargets(value) {
     }
     return targets;
 }
+// delegate_task actions that act on children already running: none starts a
+// subagent, so none needs the Golden Rules block.
+const DELEGATE_TASK_CONTROL_ACTIONS = new Set([
+    'list',
+    'steer',
+    'stop',
+    'continue'
+]);
+/**
+ * The prompt targets of a subagent call, and a write-back to run once the
+ * guard allowed it; null when the call starts no subagent. Hermes's
+ * delegate_task names each subagent's prompt `goal`, one per `tasks` entry
+ * (or a top-level `goal` in its legacy shape): each goal goes to the guard as
+ * a prompt, and the injected text goes back into the goal.
+ */
+function subagentLaunchTargets(toolName, input) {
+    const targets = collectSubagentPromptTargets(input);
+    if (toolName !== 'delegate_task' || !input || typeof input !== 'object') {
+        return { targets, writeBack: () => { } };
+    }
+    const record = input;
+    if (typeof record.action === 'string' &&
+        DELEGATE_TASK_CONTROL_ACTIONS.has(record.action)) {
+        return null;
+    }
+    const owners = [record, ...(Array.isArray(record.tasks) ? record.tasks : [])];
+    const goals = [];
+    for (const owner of owners) {
+        if (!owner || typeof owner !== 'object' || Array.isArray(owner))
+            continue;
+        const task = owner;
+        if (typeof task.goal !== 'string')
+            continue;
+        const proxy = { ...task, prompt: task.goal };
+        goals.push([task, proxy]);
+        targets.push(proxy);
+    }
+    return {
+        targets,
+        writeBack: () => {
+            for (const [task, proxy] of goals)
+                task.goal = proxy.prompt;
+        }
+    };
+}
 /**
  * Inject the Golden Rules into every prompt target or refuse the launch. Used
  * by every subagent launch path (core hooks and the harness shims), so a
@@ -10478,11 +10523,15 @@ const executeBeforeHandler = async (input) => {
         cachedTaskInjection.clear();
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
-    if (isSubagentTool(toolName)) {
-        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
+    const launch = isSubagentTool(toolName)
+        ? subagentLaunchTargets(toolName, input)
+        : null;
+    if (launch) {
+        const injection = await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
+        launch.writeBack();
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
@@ -10908,8 +10957,11 @@ export async function handleHookEvent(event) {
         // Subagent tools: inject the Golden Rules or deny the launch. A daemon
         // error, a malformed listing or a missing block never becomes an allow
         // with the generic header.
-        if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
+        const launch = isSubagentTool(toolNameRaw)
+            ? subagentLaunchTargets(toolNameRaw, toolInput)
+            : null;
+        if (launch) {
+            const injection = await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
@@ -10919,6 +10971,7 @@ export async function handleHookEvent(event) {
                     }
                 };
             }
+            launch.writeBack();
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {

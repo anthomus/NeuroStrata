@@ -3150,6 +3150,139 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
+  // Hermes's delegate_task names each subagent's prompt `goal`: one per
+  // `tasks` entry, or a top-level `goal` in the legacy shape.
+  it('PreToolUse delegate_task puts the block in every task goal and allows', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const input = {
+        tasks: [
+          { goal: 'first job', context: 'ctx one' },
+          { goal: 'second job' }
+        ]
+      }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: input
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      const sent = out.hookSpecificOutput.updatedInput
+      for (const [i, job] of ['first job', 'second job'].entries()) {
+        assert.ok(sent.tasks[i].goal.includes('### Injected daemon context'))
+        assert.ok(sent.tasks[i].goal.endsWith(job))
+        assert.equal(sent.tasks[i].prompt, undefined)
+      }
+      assert.equal(sent.tasks[0].context, 'ctx one')
+      assert.equal(sent.prompt, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task puts the block in a top-level goal', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const input = { goal: 'only job', context: 'ctx' }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: input
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      const sent = out.hookSpecificOutput.updatedInput
+      assert.ok(sent.goal.includes('### Injected daemon context'))
+      assert.ok(sent.goal.endsWith('only job'))
+      assert.equal(sent.prompt, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task denies a goal launch without the Golden Rules', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const input = { tasks: [{ goal: 'first job' }] }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: input
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.equal(input.tasks[0].goal, 'first job')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  // list, steer, stop and continue act on children that already run; they
+  // launch nothing, so they need no Golden Rules block.
+  for (const action of ['list', 'steer', 'stop', 'continue']) {
+    it(`PreToolUse delegate_task action ${action} is not a launch`, async () => {
+      const { server, url } = await createMockDaemonServer({
+        taskListMode: 'missing-injection'
+      })
+      try {
+        await start(url)
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'delegate_task',
+          tool_input: { action, subagent_id: 'sa-1', message: 'go on' }
+        })
+        assert.notEqual(out.hookSpecificOutput?.permissionDecision, 'deny')
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  it('PreToolUse delegate_task action spawn is a launch', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { action: 'spawn', tasks: [{ goal: 'job' }] }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a goal on another subagent tool is not a prompt', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: { goal: 'job' }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /carries no prompt/
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   // A prompt that already carries the marker can be spoofed or carried over
   // from a previous launch; the Golden Rules are validated on every launch.
   const markedPrompt = () =>
