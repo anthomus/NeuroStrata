@@ -10803,10 +10803,13 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     task_claim_with_delivery(args, store, &Default::default()).await
 }
 
-/// Added to a task_update reply that moves a task from in_progress to open,
-/// whoever held it; the caller judges whether its context still
+/// Added to a task_update reply that moves a task from in_progress to open
+/// (and, reworded, to blocked), whoever held it; the caller judges whether its context still
 /// has the task's context before claiming with `include_context: false`.
 pub(crate) const RECLAIM_HINT: &str = "To take this task back while this context still has its context, claim it with include_context: false.";
+
+/// The same advice after a release to blocked, which a claim cannot take.
+pub(crate) const RECLAIM_HINT_BLOCKED: &str = "To take this task back once it is unblocked, set it to open, then claim it with include_context: false while this context still has its context.";
 
 pub async fn task_claim_with_delivery(
     args: Value,
@@ -12379,8 +12382,7 @@ pub async fn handle_task_update(
     }
     let released = transition
         .as_ref()
-        // Only to open: a blocked task must be reopened before a claim.
-        .is_some_and(|t| t["from"] == "in_progress" && t["to"] == "open");
+        .and_then(|t| (t["from"] == "in_progress").then(|| t["to"].clone()));
     let mut reply = json!({
         "id": id,
         "namespace": namespace,
@@ -12394,8 +12396,11 @@ pub async fn handle_task_update(
         "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     });
-    if released {
-        reply["reclaim_hint"] = json!(RECLAIM_HINT);
+    // A blocked task must be reopened before it can be claimed again.
+    match released.as_ref().and_then(Value::as_str) {
+        Some("open") => reply["reclaim_hint"] = json!(RECLAIM_HINT),
+        Some("blocked") => reply["reclaim_hint"] = json!(RECLAIM_HINT_BLOCKED),
+        _ => {}
     }
     encode(&reply)
 }
