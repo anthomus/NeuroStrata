@@ -10809,7 +10809,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
 pub(crate) const RECLAIM_HINT: &str = "To take this task back while this context still has its context, claim it with include_context: false.";
 
 /// The same advice after a release to blocked, which a claim cannot take.
-pub(crate) const RECLAIM_HINT_BLOCKED: &str = "To take this task back once it is unblocked, set it to open, then claim it with include_context: false while this context still has its context.";
+pub(crate) const RECLAIM_HINT_BLOCKED: &str = "To take this task back once it is unblocked, set it to open with a note saying what unblocked it, then claim it with include_context: false while this context still has its context.";
 
 pub async fn task_claim_with_delivery(
     args: Value,
