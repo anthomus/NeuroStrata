@@ -2837,9 +2837,11 @@ pub(crate) async fn task_payload_without_retired_entries(
             let mut items: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
             let mut noted = false;
             for part in &parts {
-                // The failed-search line names no memory, so there is nothing
-                // to check and it stays.
-                if part.lines == [TASK_BLOCK_SEARCH_FAILED_LINE] {
+                // The failed-search lines name no memory, so there is nothing
+                // to check and they stay.
+                if part.lines == [TASK_BLOCK_SEARCH_FAILED_LINE]
+                    || part.lines == [TASK_BLOCK_SEARCH_PARTLY_FAILED_LINE]
+                {
                     items.push((part.section, false, part.lines.clone()));
                     continue;
                 }
@@ -3014,6 +3016,10 @@ enum TaskBlockSection {
 /// found none, so the block never reads as if nothing matched.
 const TASK_BLOCK_SEARCH_FAILED_LINE: &str =
     "  - (Related memories could not be loaded: call neurostrata_search_memory)";
+/// Follows the related memories a task's search found before a wider round
+/// failed, so a cut-short list never reads as complete.
+const TASK_BLOCK_SEARCH_PARTLY_FAILED_LINE: &str =
+    "  - (Some related memories could not be loaded: call neurostrata_search_memory)";
 /// Stands in a stored task block for the memory entries and bridges a failed
 /// read left unverified and so dropped.
 const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
@@ -7563,6 +7569,7 @@ async fn build_task_graph_context_with_rules(
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
     let mut golden_lines = golden_prompt_lines(rules.golden_rules);
+    let mut search_error: Option<String> = None;
     // A failed read is said in the block, so a subagent never takes a short
     // list for the whole one.
     if let Some(note) = rules.read_failure {
@@ -7668,6 +7675,7 @@ async fn build_task_graph_context_with_rules(
                     kept = eligible_hits.len(),
                     "task context search round failed"
                 );
+                search_error = Some(e.to_string());
                 if eligible_hits.is_empty() {
                     golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
                 }
@@ -8014,6 +8022,10 @@ async fn build_task_graph_context_with_rules(
     }
 
     let expansion_error_value = expansion_error.map(Value::String).unwrap_or(Value::Null);
+    let search_error_value = search_error
+        .clone()
+        .map(Value::String)
+        .unwrap_or(Value::Null);
 
     let mut auto_retrieved_context = json!({
         "query": payload.content,
@@ -8022,6 +8034,7 @@ async fn build_task_graph_context_with_rules(
         "related_edges": related_edges,
         "next_hop_calls": next_hop_calls,
         "expansion_error": expansion_error_value,
+        "search_error": search_error_value,
         "normative_memories": normative_memories,
         "structural_anchors": structural_anchors,
         "conceptual_bridges": conceptual_bridges,
@@ -8073,6 +8086,13 @@ async fn build_task_graph_context_with_rules(
     let subagent_prompt = loop {
         let mut entries = golden_lines.clone();
         entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
+        if search_error.is_some()
+            && !golden_lines
+                .iter()
+                .any(|line| line == TASK_BLOCK_SEARCH_FAILED_LINE)
+        {
+            entries.push(TASK_BLOCK_SEARCH_PARTLY_FAILED_LINE.to_string());
+        }
         let render = |entries: &[String]| {
             render_subagent_prompt(
                 namespace,

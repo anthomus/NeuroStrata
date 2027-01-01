@@ -4,6 +4,8 @@ use super::*;
 
 const SEARCH_FAILED: &str =
     "  - (Related memories could not be loaded: call neurostrata_search_memory)";
+const SEARCH_PARTLY_FAILED: &str =
+    "  - (Some related memories could not be loaded: call neurostrata_search_memory)";
 const NOTHING_MATCHED: &str = "no pre-existing memories matched";
 
 /// A memory in `MyProj` written as `text`, so its vector is the stub
@@ -112,7 +114,7 @@ async fn a_failed_memory_search_is_named_in_the_task_block() {
 /// nothing found (here pinned facts, which show only as Golden Rules, fill
 /// the first page of twelve), the block says the search failed.
 #[tokio::test]
-async fn a_failed_wider_round_says_so_only_when_nothing_was_found() {
+async fn a_failed_wider_round_says_what_it_could_not_load() {
     let pinned = || json!({ "pinned": true });
     let store = temp_store().await;
     store.init("MyProj").await.unwrap();
@@ -134,7 +136,8 @@ async fn a_failed_wider_round_says_so_only_when_nothing_was_found() {
     assert_eq!(refused(&wider_fails), 1, "the wider round ran and failed");
     assert!(none.lines().any(|line| line == SEARCH_FAILED), "{none}");
 
-    // A fact on the first page is kept, and the block says nothing more.
+    // A fact on the first page is kept, and the block says the rest could
+    // not be loaded.
     let store = temp_store().await;
     store.init("MyProj").await.unwrap();
     for n in 0..11 {
@@ -151,10 +154,20 @@ async fn a_failed_wider_round_says_so_only_when_nothing_was_found() {
     let id = create_task(&store, "MyProj", "always use podman", 2).await;
     let (vector, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
     let wider_fails = failing_from(&store, 13);
-    let (_, kept) = build_task_graph_context(&wider_fails, "MyProj", &id, &vector, &payload).await;
+    let (context, kept) =
+        build_task_graph_context(&wider_fails, "MyProj", &id, &vector, &payload).await;
     assert_eq!(refused(&wider_fails), 1, "the wider round ran and failed");
     assert!(kept.contains("`fact-near`"), "{kept}");
     assert!(!kept.contains(SEARCH_FAILED), "{kept}");
+    assert!(
+        kept.lines().any(|line| line == SEARCH_PARTLY_FAILED),
+        "{kept}"
+    );
+    assert!(context["search_error"].is_string(), "{context}");
+    // A search that never failed reports no error and no partial line.
+    let (clean, whole) = build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
+    assert!(clean["search_error"].is_null(), "{clean}");
+    assert!(!whole.contains(SEARCH_PARTLY_FAILED), "{whole}");
 }
 
 /// Create and claim each answer with the block and store it, and a rename
