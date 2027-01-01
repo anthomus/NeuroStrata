@@ -12406,10 +12406,12 @@ fn note_saved(entry: &Value, redacted: bool) -> Option<Value> {
     if redacted {
         saved["note"] = json!(stored);
     } else {
-        saved["head"] = json!(stored
-            .chars()
-            .take(NOTE_SAVED_HEAD_CHARS)
-            .collect::<String>());
+        saved["head"] = json!(
+            stored
+                .chars()
+                .take(NOTE_SAVED_HEAD_CHARS)
+                .collect::<String>()
+        );
     }
     Some(saved)
 }
