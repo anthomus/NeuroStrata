@@ -3182,6 +3182,26 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
+  it('PreToolUse delegate_task reads tasks sent as a JSON string, as Hermes does', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { goal: 'ignored', tasks: '[{"goal":"batch job"}]' }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      const sent = out.hookSpecificOutput.updatedInput
+      assert.ok(Array.isArray(sent.tasks))
+      assert.ok(sent.tasks[0].goal.includes('### Injected daemon context'))
+      assert.ok(sent.tasks[0].goal.endsWith('batch job'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse delegate_task puts the block in a top-level goal', async () => {
     const { server, url } = await createMockDaemonServer()
     try {

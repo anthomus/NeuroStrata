@@ -10772,9 +10772,22 @@ function subagentLaunchTargets(
   // The call itself and its `input`/`args` wrappers, as for `prompt`.
   const records = [...targets]
   const goals: [Record<string, unknown>, Record<string, unknown>][] = []
+  const parsedTasks: [Record<string, unknown>, unknown[]][] = []
   let carriesTasks = false
   for (const record of records) {
-    const tasks = Array.isArray(record.tasks) ? record.tasks : []
+    let tasks: unknown[] = Array.isArray(record.tasks) ? record.tasks : []
+    if (typeof record.tasks === 'string') {
+      // Hermes parses tasks sent as a JSON string, as small models do.
+      try {
+        const parsed: unknown = JSON.parse(record.tasks)
+        if (Array.isArray(parsed)) {
+          tasks = parsed
+          parsedTasks.push([record, parsed])
+        }
+      } catch {
+        // Hermes refuses a string it cannot parse: nothing is launched.
+      }
+    }
     if (tasks.length > 0) carriesTasks = true
     for (const owner of [record, ...tasks]) {
       if (!owner || typeof owner !== 'object' || Array.isArray(owner)) continue
@@ -10802,6 +10815,7 @@ function subagentLaunchTargets(
     targets,
     writeBack: () => {
       for (const [task, proxy] of goals) task.goal = proxy.prompt
+      for (const [record, tasks] of parsedTasks) record.tasks = tasks
     }
   }
 }
