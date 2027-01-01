@@ -1154,9 +1154,11 @@ fn an_odd_memory_type_keeps_its_rule_readable() {
             });
             assert_eq!(read.collect::<Vec<_>>(), [format!("text {id}")], "{file}");
         }
-        assert!(!lines
-            .iter()
-            .any(|l| l.as_str().unwrap().contains(['\r', '\n'])));
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.as_str().unwrap().contains(['\r', '\n']))
+        );
         assert!(lines.contains(&json!("[rule] p-1: text p-1")), "{file}");
         assert!(
             lines.contains(&json!("[release  v2] p-2: text p-2")),

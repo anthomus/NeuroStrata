@@ -13,11 +13,11 @@
 //! nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
-use super::machine::{annotate, Ctx, Status, Task};
+use super::machine::{Ctx, Status, Task, annotate};
 use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
-use crate::formal_kernel::{handover_allowed, KernelClaimState};
+use crate::formal_kernel::{KernelClaimState, handover_allowed};
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -304,7 +304,7 @@ pub fn begin_recall_epoch(
             .and_then(EpochStart::parse)
             .unwrap_or(EpochStart::Resume),
         Some(SessionEventKind::End) => {
-            return ledger.end_session_once(&scope, ev.event_id.as_deref())
+            return ledger.end_session_once(&scope, ev.event_id.as_deref());
         }
         None => return,
     };
@@ -362,17 +362,16 @@ pub(crate) async fn handle_report(
         }
         Some(_) => false,
     };
-    if resets {
-        if let Some(namespace) = event
+    if resets
+        && let Some(namespace) = event
             .namespace
             .as_deref()
             .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-        {
-            let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
-            crate::server::as_principal(principal, || {
-                begin_recall_epoch(&event, &resolved_namespace, delivered)
-            });
-        }
+    {
+        let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
+        crate::server::as_principal(principal, || {
+            begin_recall_epoch(&event, &resolved_namespace, delivered)
+        });
     }
     reply
 }
@@ -1352,13 +1351,13 @@ fn annotate_handoff(task: &Task, ctx: &Ctx) -> Task {
     let mut noted = annotate(task, ctx);
     if let Some(idx) = existing {
         let obj = task_obj_mut(&mut noted.payload);
-        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut) {
-            if let Some(entry) = history.pop() {
-                if idx < history.len() {
-                    history[idx] = entry;
-                } else {
-                    history.push(entry);
-                }
+        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut)
+            && let Some(entry) = history.pop()
+        {
+            if idx < history.len() {
+                history[idx] = entry;
+            } else {
+                history.push(entry);
             }
         }
     }
@@ -1548,11 +1547,7 @@ async fn in_progress_tasks(
 /// place, so reporting `ended` for it would claim a release that did not
 /// happen.
 fn handoff_action(end: bool, ended: bool) -> &'static str {
-    if end && ended {
-        "ended"
-    } else {
-        "handoff"
-    }
+    if end && ended { "ended" } else { "handoff" }
 }
 
 /// The write context shared by the session lifecycle handlers: the store,
@@ -1672,10 +1667,8 @@ async fn note_session_tasks(
             // when its text changed (a compaction's excerpt is read again
             // from a transcript that grew): this task's own note with that
             // id makes it a repeat, so the accepted handoff stays.
-            if !repeat {
-                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
-                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
-                }
+            if !repeat && let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                repeat = task_has_event_note(&value, session, &safe_event_id(id));
             }
         }
         // A replayed end from before the claim's latest revival or claim cycle
