@@ -50335,6 +50335,8 @@ mod tests {
         /// Refuse the page form as a store that overrides only the list form
         /// does (the trait default).
         refuse_page_raw_distance: bool,
+        /// Fail only the page form with this text (the list form works).
+        fail_page_raw_distance: Option<String>,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50409,6 +50411,7 @@ mod tests {
                 fail_raw_distance: None,
                 refuse_list_raw_distance: false,
                 refuse_page_raw_distance: false,
+                fail_page_raw_distance: None,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50473,6 +50476,9 @@ mod tests {
             query: crate::traits::RawDistanceQuery,
         ) -> anyhow::Result<crate::traits::RawDistancePage> {
             if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            if let Some(message) = &self.fail_page_raw_distance {
                 anyhow::bail!("{message}");
             }
             if self.refuse_page_raw_distance {

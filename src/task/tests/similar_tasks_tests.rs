@@ -313,6 +313,31 @@ async fn a_store_serving_only_the_list_form_lists_similar_tasks() {
     assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
 }
 
+/// Only a refused page form falls back: a page-form failure with a working
+/// list form still gives the fixed failure message.
+#[tokio::test]
+async fn a_failed_page_lookup_does_not_fall_back_to_the_list_form() {
+    let inner = store_with_namespace("MyProj").await;
+    create_titled(&inner, "alpha work").await;
+    let failing_page: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_page_raw_distance: Some("injected timeout".to_string()),
+        ..FaultStore::new(inner.clone())
+    });
+    let found = similar_tasks::find(
+        failing_page.as_ref(),
+        built_in().as_ref(),
+        "MyProj",
+        "myproj-new",
+        &unit([1.0, 0.0, 0.0, 0.0]),
+        "agent",
+    )
+    .await;
+    assert_eq!(
+        found,
+        similar_tasks::SimilarTasks::Failed(similar_tasks::LOOKUP_FAILED)
+    );
+}
+
 /// A store that refuses both forms gets the fixed unsupported message.
 #[tokio::test]
 async fn a_store_refusing_both_forms_gives_the_fixed_message() {
