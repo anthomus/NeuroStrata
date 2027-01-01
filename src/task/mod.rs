@@ -12352,7 +12352,12 @@ pub async fn handle_task_update(
     let summary = task_summary(&id, &task.payload, false);
     let mut reply = Map::new();
     reply.insert("id".to_string(), json!(id));
-    reply.insert("title".to_string(), summary["title"].clone());
+    // A title stored before redaction existed may still hold a secret; the
+    // save redacts a copy, so the reply redacts its own.
+    reply.insert(
+        "title".to_string(),
+        json!(crate::secrets::redact(&task.payload.content).0),
+    );
     reply.insert("status".to_string(), json!(task.status().as_str()));
     if let Some(t) = transition {
         reply.insert("transition".to_string(), t);
@@ -12392,7 +12397,12 @@ pub async fn handle_task_update(
     let held_live = claim_live_before
         && task.status() != Status::Done
         && !claim::is_unheld(task.payload.metadata.get("task"));
-    if held_live && effective_session.is_some() && !caller_matches_holder {
+    // A call without a session is not known to be another session.
+    if held_live
+        && effective_session.is_some()
+        && caller_session.is_some()
+        && !caller_matches_holder
+    {
         reply.insert(
             "held_by_another_session".to_string(),
             json!({ "assignee": holder.assignee }),
@@ -26398,6 +26408,22 @@ mod tests {
         )
         .await;
         assert!(!reply.contains(key), "{reply}");
+
+        // A note-only update of a row whose stored title still holds a
+        // secret does not send the secret back in the reply's title.
+        let (vector, mut legacy) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+        legacy.content = format!("old title {key}");
+        store
+            .upsert("MyProj", &first_id, vector, legacy)
+            .await
+            .unwrap();
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": first_id, "note": "a plain note" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.contains(key), "{reply}");
         let (_, renamed) = store.get("MyProj", &first_id).await.unwrap().unwrap();
         let row = format!("{} {}", renamed.content, renamed.metadata);
         assert!(!row.contains(key), "{row}");
@@ -33381,8 +33407,26 @@ mod tests {
 
         let own = create_task(&store, "MyProj", "own work", 2).await;
         claim(own.clone()).await;
+        assert_eq!(status_of(&store, "MyProj", &own).await, Status::InProgress);
         let padded = note_by(own.clone(), " ses_a ").await;
         assert!(padded.get("held_by_another_session").is_none(), "{padded}");
+        let sessionless = handle_task_update(
+            json!({ "namespace": "MyProj", "id": own, "note": "no session" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let sessionless: Value = serde_json::from_str(&sessionless).expect(&sessionless);
+        assert!(
+            sessionless.get("held_by_another_session").is_none(),
+            "{sessionless}"
+        );
+        let other = note_by(own.clone(), "ses_b").await;
+        assert_eq!(
+            other["held_by_another_session"],
+            json!({ "assignee": "agent-a" }),
+            "the claim is live: {other}"
+        );
 
         let stale = create_task(&store, "MyProj", "stale work", 2).await;
         claim(stale.clone()).await;
@@ -33399,6 +33443,10 @@ mod tests {
             store.clone(),
         )
         .await;
+        assert_eq!(
+            status_of(&store, "MyProj", &released).await,
+            Status::Blocked
+        );
         let reply = note_by(released.clone(), "ses_b").await;
         assert!(reply.get("held_by_another_session").is_none(), "{reply}");
 
