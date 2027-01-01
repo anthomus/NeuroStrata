@@ -13591,8 +13591,6 @@ pub async fn handle_task_complete(
     let mut pending_registry: Option<Vec<String>> = None;
     let mut registry_warnings: Vec<String> = Vec::new();
     let mut follow_up_created_ids: Vec<String> = Vec::new();
-    // The linked row's text, so Path 3 does not write it a second time.
-    let mut linked_content: Option<String> = None;
 
     // Path 2: link an existing memory. A passed link or inline memory is
     // recorded even when an extraction already exists (Path 1): the agent
@@ -13642,7 +13640,6 @@ pub async fn handle_task_complete(
                     id
                 ));
             }
-            linked_content = Some(payload.content.clone());
             // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
             let metadata = payload.metadata.as_object();
             if let Some(mesh) = metadata
@@ -13804,30 +13801,16 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Path 3: inline memory extraction. On a task that already has an
-    // extraction, a memory with no text is ignored as before, and a text
-    // already extracted from this task (or just linked) is not written again,
-    // whatever its memory type or anchors.
+    // Path 3: inline memory extraction. What the agent passes is written as
+    // sent, through the add_memory pipeline and its dedup. On a task that
+    // already has an extraction, a memory with no text is ignored as before.
     let passed_text = memory
         .as_ref()
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let already_saved = passed_text.is_some_and(|text| {
-        linked_content.as_deref().map(str::trim) == Some(text)
-            || memories.iter().any(|m| {
-                m.id != id
-                    && m.payload.content.trim() == text
-                    && !gate::is_retired(&m.payload.metadata, now)
-                    && m.payload
-                        .metadata
-                        .get("extracted_from")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(id.as_str())))
-            })
-    });
-    if (!edge || passed_text.is_some()) && !already_saved {
+    if !edge || passed_text.is_some() {
         if let Some(mem) = &memory {
             if !mem.is_object() {
                 return Err(
@@ -40665,32 +40648,6 @@ mod tests {
 
     fn copies_of(rows: &[SearchResult], text: &str) -> usize {
         rows.iter().filter(|r| r.payload.content == text).count()
-    }
-
-    /// An owner ruling saved as a rule with extracted_from, then passed again
-    /// as the completion's memory (type left to its default), stays one row.
-    #[tokio::test]
-    async fn a_ruling_saved_as_a_rule_is_not_written_again_as_a_fact() {
-        let store = store_with_namespace("MyProj").await;
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim(&store, &id).await;
-        let text = "an owner ruling, saved as a rule";
-        put_decision(
-            &store,
-            "rule",
-            text,
-            json!({ "extracted_from": [id.as_str()] }),
-        )
-        .await;
-        complete_json(
-            &store,
-            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
-                    "memory": { "content": text } }),
-        )
-        .await
-        .expect("completes");
-        let rows = store.list("MyProj", None, None).await.unwrap();
-        assert_eq!(copies_of(&rows, text), 1);
     }
 
     /// With an extraction in place, a null memory or one with blank text
