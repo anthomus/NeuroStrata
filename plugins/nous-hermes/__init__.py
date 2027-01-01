@@ -29,11 +29,19 @@ _HOOK_SPECS = [
 ]
 
 
-def _project_root(event: dict[str, Any]) -> str:
+def _project_root(event: dict[str, Any], ctx: Any = None) -> str:
     for key in ("project_root", "projectRoot", "cwd", "working_dir", "workingDir"):
         value = event.get(key)
         if isinstance(value, str) and value.strip():
             return os.path.realpath(os.path.abspath(value))
+    # One Hermes program runs the sessions of several projects, and its own
+    # folder is none of them: session_cwd() (Hermes 1.1.2) names the session's.
+    try:
+        value = ctx.session_cwd() if ctx is not None else None
+    except Exception:
+        value = None
+    if isinstance(value, str) and value.strip():
+        return os.path.realpath(os.path.abspath(value))
     return os.path.realpath(os.getcwd())
 
 
@@ -122,7 +130,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             payload.update(kwargs)
             payload.setdefault("hook_event_name", hook_name)
             payload.setdefault("hookEventName", hook_name)
-            project_root = _project_root(payload)
+            project_root = _project_root(payload, ctx)
             session_id = _session_id(payload)
             agent_id = _agent_id(payload)
             tool_name = (
