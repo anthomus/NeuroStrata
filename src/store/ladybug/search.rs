@@ -307,9 +307,9 @@ pub(super) fn rows_where<'a>(
         }
         if keys.len() <= by_key {
             let mut found = rows_by_id(conn, None, keys.iter().map(|(id, _)| id.as_str()))?;
-            return Ok(Box::new(keys.into_iter().filter_map(move |(id, namespace)| {
-                found.remove(&id).map(|row| Ok((id, namespace, row)))
-            })));
+            return Ok(Box::new(keys.into_iter().filter_map(
+                move |(id, namespace)| found.remove(&id).map(|row| Ok((id, namespace, row))),
+            )));
         }
     }
     let query = format!(
