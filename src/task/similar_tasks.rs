@@ -88,10 +88,21 @@ pub(crate) async fn find(
         limit: SIMILAR_TASK_POOL + 1,
         scope: DedupCandidateScope::Task,
     };
-    let rows = match store
-        .nearest_by_raw_distance(namespace, vector.to_vec(), query)
+    // A store that overrides only the list form refuses Task scope in the
+    // page form's default: ask the list form then.
+    let looked_up = match store
+        .nearest_page_by_raw_distance(namespace, vector.to_vec(), query.clone())
         .await
     {
+        Ok(page) => Ok(page.rows),
+        Err(error) if error.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED => {
+            store
+                .nearest_by_raw_distance(namespace, vector.to_vec(), query)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let rows = match looked_up {
         Ok(rows) => rows,
         Err(error) => {
             if error.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED {
@@ -112,14 +123,18 @@ pub(crate) async fn find(
         picked
             .into_iter()
             .map(|(row, similarity)| {
-                let (title, _) =
+                let (title, cut) =
                     super::truncate_on_grapheme_boundary(&row.payload.content, SIMILAR_TITLE_BYTES);
-                json!({
+                let mut entry = json!({
                     "id": row.id,
                     "title": title,
                     "status": super::gate::task_status_of(&row.payload.metadata).as_str(),
                     "similarity": (similarity * 100.0).round() / 100.0,
-                })
+                });
+                if cut {
+                    entry["title_truncated"] = json!(true);
+                }
+                entry
             })
             .collect(),
     )

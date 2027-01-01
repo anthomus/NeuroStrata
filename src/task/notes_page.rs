@@ -159,9 +159,15 @@ pub(crate) fn put_recent(task: &mut Map<String, Value>, notes: &[Value]) -> Opti
 
 /// The one line a fresh claim adds when older notes than the ones it shows
 /// exist.
-pub(crate) fn older_notes_hint(older: usize, oldest_shown: usize) -> String {
+/// `oldest_shown` is also the count of older notes: indices start at 0.
+pub(crate) fn older_notes_hint(oldest_shown: usize) -> String {
+    let (count, read) = if oldest_shown == 1 {
+        ("1 older note".to_string(), "read it")
+    } else {
+        (format!("{oldest_shown} older notes"), "read them")
+    };
     format!(
-        "{older} older notes: read them with neurostrata_task_get, notes_before: {oldest_shown} (notes_limit 1-{TASK_NOTES_MAX_LIMIT} a page, default {TASK_NOTES_DEFAULT_LIMIT}), or notes_query: <text> to find one."
+        "{count}: {read} with neurostrata_task_get, notes_before: {oldest_shown} (notes_limit 1-{TASK_NOTES_MAX_LIMIT} a page, default {TASK_NOTES_DEFAULT_LIMIT}), or notes_query: <text> to find one."
     )
 }
 

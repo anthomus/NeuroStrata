@@ -98,6 +98,7 @@ async fn a_near_copy_is_created_and_the_reply_lists_the_first() {
         json!("alpha work"),
         "{reply}"
     );
+    assert!(reply["similar_tasks"][0].get("title_truncated").is_none());
     assert_eq!(
         reply["similar_tasks_note"],
         json!(similar_tasks::SIMILAR_TASKS_NOTE)
@@ -282,6 +283,86 @@ async fn an_empty_title_vector_gives_the_fixed_message() {
     }
 }
 
+/// The lookup uses the page form: a store that serves only that form, and
+/// refuses the list form as the trait default does, still lists the match.
+#[tokio::test]
+async fn a_store_serving_only_the_page_form_lists_similar_tasks() {
+    let inner = store_with_namespace("MyProj").await;
+    let (first, _) = create_titled(&inner, "alpha work").await;
+    let page_only: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_list_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let (_, reply) = create_titled(&page_only, "alpha work again").await;
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
+    assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
+}
+
+/// A store that overrides only the list form refuses the page form (the
+/// trait default); the lookup falls back to the list form and lists the match.
+#[tokio::test]
+async fn a_store_serving_only_the_list_form_lists_similar_tasks() {
+    let inner = store_with_namespace("MyProj").await;
+    let (first, _) = create_titled(&inner, "alpha work").await;
+    let list_only: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_page_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let (_, reply) = create_titled(&list_only, "alpha work again").await;
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
+    assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
+}
+
+/// Only a refused page form falls back: a page-form failure with a working
+/// list form still gives the fixed failure message.
+#[tokio::test]
+async fn a_failed_page_lookup_does_not_fall_back_to_the_list_form() {
+    let inner = store_with_namespace("MyProj").await;
+    create_titled(&inner, "alpha work").await;
+    let failing_page: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_page_raw_distance: Some("injected timeout".to_string()),
+        ..FaultStore::new(inner.clone())
+    });
+    let found = similar_tasks::find(
+        failing_page.as_ref(),
+        built_in().as_ref(),
+        "MyProj",
+        "myproj-new",
+        &unit([1.0, 0.0, 0.0, 0.0]),
+        "agent",
+    )
+    .await;
+    assert_eq!(
+        found,
+        similar_tasks::SimilarTasks::Failed(similar_tasks::LOOKUP_FAILED)
+    );
+}
+
+/// A store that refuses both forms gets the fixed unsupported message.
+#[tokio::test]
+async fn a_store_refusing_both_forms_gives_the_fixed_message() {
+    let inner = store_with_namespace("MyProj").await;
+    create_titled(&inner, "alpha work").await;
+    let neither: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_page_raw_distance: true,
+        refuse_list_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let found = similar_tasks::find(
+        neither.as_ref(),
+        built_in().as_ref(),
+        "MyProj",
+        "myproj-new",
+        &unit([1.0, 0.0, 0.0, 0.0]),
+        "agent",
+    )
+    .await;
+    assert_eq!(
+        found,
+        similar_tasks::SimilarTasks::Failed(similar_tasks::LOOKUP_UNSUPPORTED)
+    );
+}
+
 #[tokio::test]
 async fn a_failed_lookup_creates_the_task_with_the_fixed_message() {
     let inner = store_with_namespace("MyProj").await;
@@ -376,4 +457,30 @@ async fn the_listed_similarity_is_rounded_and_a_long_title_cut_on_a_grapheme() {
         json!(format!("a{}", cluster.repeat(29))),
         "{reply}"
     );
+    assert_eq!(reply["similar_tasks"][0]["title_truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn a_task_in_another_namespace_is_not_listed() {
+    let store = store_with_namespace("MyProj").await;
+    store.init("Other").await.expect("create the other schema");
+    let payload = MemoryPayload {
+        content: "always use podman".to_string(),
+        user_id: "kenton".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({}),
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    store
+        .upsert("Other", &id, unit([0.0, 0.0, 1.0, 0.0]), payload)
+        .await
+        .unwrap();
+    let elsewhere = create(&store, json!({"namespace": "Other", "title": "alpha work"})).await;
+    assert!(elsewhere["id"].is_string(), "{elsewhere}");
+    let (_, reply) = create_titled(&store, "alpha work again").await;
+    assert!(reply.get("similar_tasks").is_none(), "{reply}");
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
 }

@@ -1021,10 +1021,12 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
     if with_history {
         // A task with no notes yet has no history field: an empty list, as
         // its history_count of 0 says.
-        summary["history"] = if history.is_null() {
-            json!([])
-        } else {
-            history
+        // Notes carry their index here too, so a task_list row and a
+        // task_get page name the same note the same way.
+        summary["history"] = match &history {
+            Value::Null => json!([]),
+            Value::Array(notes) => json!(notes_page::all_notes(notes)),
+            _ => history,
         };
     } else {
         summary["history_count"] = json!(history.as_array().map_or(0, Vec::len));
@@ -9312,7 +9314,7 @@ async fn record_graph_query_inner(
         // NOTE (spec §6 R6.2): this is the PRE-dispatch legacy path. It writes
         // only the legacy `queries[]` row + the single task stamp above; it must
         // NOT write an `events[]` receipt, because no outcome exists yet. Receipts
-        // are written exclusively by `record_tool_receipt_renewing_in` after the handler returns.
+        // are written exclusively by `record_tool_receipt_renewing_from` after the handler returns.
         tool_receipts::mutate_session_ledger(&ledger_path, &ns, |doc| {
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric
@@ -10981,7 +10983,7 @@ pub async fn task_claim_with_delivery(
                 Ok(r) => r,
                 Err(e) => {
                     return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
                     );
                 }
             };
@@ -11111,6 +11113,18 @@ pub async fn task_claim_with_delivery(
             scope,
         }) => (took_over_worktree, scope_root, scope),
     };
+    // Read before the save, so a refusal never reports BLOCKED for a claim
+    // already committed, and before the graph context, so a refused claim
+    // does not build it for nothing.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
+            );
+        }
+    };
 
     // No re-read guard here: the per-task claim lock above is held across
     // this save, so no claim-path writer can interleave between the load
@@ -11148,17 +11162,6 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
-    // Read before the save: a refusal after it would report BLOCKED for a
-    // claim already committed.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -12140,7 +12143,7 @@ pub async fn handle_task_update(
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}. The task was not changed."
                 );
             }
         };
@@ -12156,7 +12159,7 @@ pub async fn handle_task_update(
             Ok(r) => r,
             Err(e) => {
                 return format!(
-                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}. The task was not changed."
                 );
             }
         };
@@ -12365,7 +12368,7 @@ fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
         if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
             obj.insert(
                 "older_notes".to_string(),
-                json!(notes_page::older_notes_hint(oldest, oldest)),
+                json!(notes_page::older_notes_hint(oldest)),
             );
         }
     }
@@ -31053,6 +31056,7 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+
     /// Resuming a blocked row whose older claim went stale releases it; a
     /// blank `assignee` on that call keeps the caller's token as the label.
     #[tokio::test]
@@ -32353,7 +32357,8 @@ mod tests {
         assert!(note.contains(&token), "{note}");
         assert!(!note.contains("ses_b"), "{note}");
 
-        // An old holder that recorded no session has no token: `unknown`.
+        // An old holder whose session is the absent sentinel has no token:
+        // `unknown`.
         let other = create_task(&store, "MyProj", "other work", 2).await;
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
@@ -32372,7 +32377,7 @@ mod tests {
             .find(|n| n.contains("took over a stale claim"))
             .unwrap_or_else(|| panic!("no takeover note: {task}"))
             .to_string();
-        assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(note.contains("by unknown)"), "{note}");
         assert!(!note.contains("ses_b"), "{note}");
     }
 
@@ -32962,7 +32967,11 @@ mod tests {
         )
         .await;
         let full: Value = serde_json::from_str(&full_text).unwrap();
-        assert_eq!(full["tasks"][0]["history"], history);
+        // The same notes, each with its index, as task_get gives them.
+        assert_eq!(
+            full["tasks"][0]["history"],
+            json!(notes_page::all_notes(history.as_array().unwrap()))
+        );
         assert!(full["tasks"][0].get("history_count").is_none());
         let list_sizes = (text.len(), full_text.len());
 
@@ -50344,6 +50353,14 @@ mod tests {
         inner: Arc<dyn VectorStore>,
         /// Fail the raw-distance lookup with this text.
         fail_raw_distance: Option<String>,
+        /// Refuse the list form of the raw-distance lookup as a store that
+        /// serves only the page form does (the trait default).
+        refuse_list_raw_distance: bool,
+        /// Refuse the page form as a store that overrides only the list form
+        /// does (the trait default).
+        refuse_page_raw_distance: bool,
+        /// Fail only the page form with this text (the list form works).
+        fail_page_raw_distance: Option<String>,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50416,6 +50433,9 @@ mod tests {
             FaultStore {
                 inner,
                 fail_raw_distance: None,
+                refuse_list_raw_distance: false,
+                refuse_page_raw_distance: false,
+                fail_page_raw_distance: None,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50466,8 +50486,30 @@ mod tests {
             if let Some(message) = &self.fail_raw_distance {
                 anyhow::bail!("{message}");
             }
+            if self.refuse_list_raw_distance {
+                anyhow::bail!(crate::traits::TASK_LOOKUP_UNSUPPORTED);
+            }
             self.inner
                 .nearest_by_raw_distance(namespace, vector, query)
+                .await
+        }
+        async fn nearest_page_by_raw_distance(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            query: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<crate::traits::RawDistancePage> {
+            if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            if let Some(message) = &self.fail_page_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            if self.refuse_page_raw_distance {
+                anyhow::bail!(crate::traits::TASK_LOOKUP_UNSUPPORTED);
+            }
+            self.inner
+                .nearest_page_by_raw_distance(namespace, vector, query)
                 .await
         }
         async fn active_generation_snapshot(
@@ -50861,13 +50903,31 @@ mod tests {
             let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
             let mut fault = FaultStore::new(inner.clone());
             fault.fail_registry_on_call = Some(2);
-            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            // Count searches too: a refused new claim must not build the
+            // graph context, which searches.
+            let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+                inner: Arc::new(fault),
+                searches: searches.clone(),
+                fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
 
             let reply = handle_task_claim(claim_args(&id), store).await;
             assert!(
                 reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
                 "repeat {repeat}: {reply}"
             );
+            assert!(
+                reply.ends_with("The task was not changed."),
+                "repeat {repeat}: {reply}"
+            );
+            if !repeat {
+                assert_eq!(
+                    searches.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a refused new claim builds no graph context: {reply}"
+                );
+            }
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
         }
@@ -50908,6 +50968,10 @@ mod tests {
                 "call {call}: {reply}"
             );
             assert!(reply.contains(refused), "call {call}: {reply}");
+            assert!(
+                reply.ends_with("The task was not changed."),
+                "call {call}: {reply}"
+            );
             let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
             assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
         }

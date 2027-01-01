@@ -399,3 +399,62 @@ async fn a_fresh_claim_of_a_short_task_has_no_older_notes_line() {
     assert!(task.get("older_notes").is_none(), "{reply}");
     assert!(task.get("last_handoff").is_none(), "{reply}");
 }
+
+#[tokio::test]
+async fn a_fresh_claim_with_one_older_note_says_note_not_notes() {
+    // Five notes plus the claim's own transition: one note sits below the five.
+    let (store, id) = task_with_notes(&numbered(5)).await;
+    let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
+    assert_eq!(
+        reply["task"]["older_notes"],
+        json!(
+            "1 older note: read it with neurostrata_task_get, notes_before: 1 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."
+        ),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn task_list_with_history_gives_each_note_its_index() {
+    let (store, id) = task_with_notes(&numbered(3)).await;
+    let listed: Value = serde_json::from_str(
+        &handle_task_list(
+            json!({ "namespace": "MyProj", "include_history": true }),
+            store.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    let row = listed["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == json!(id)))
+        .unwrap_or_else(|| panic!("no row: {listed}"));
+    assert_eq!(indices(row), vec![0, 1, 2], "{row}");
+}
+
+#[tokio::test]
+async fn task_list_with_history_indexes_note_objects_and_passes_a_legacy_string_through() {
+    let (store, id) = task_with_notes(&numbered(1)).await;
+    edit_task(&store, &id, |t| {
+        t["history"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!("legacy"));
+    })
+    .await;
+    let listed: Value = serde_json::from_str(
+        &handle_task_list(
+            json!({ "namespace": "MyProj", "include_history": true }),
+            store.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    let row = listed["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == json!(id)))
+        .unwrap_or_else(|| panic!("no row: {listed}"));
+    let history = row["history"].as_array().expect("history");
+    assert_eq!(history[0], json!("legacy"), "{row}");
+    assert_eq!(history[1]["index"], json!(1), "{row}");
+}
