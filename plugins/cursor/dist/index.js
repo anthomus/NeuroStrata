@@ -9037,17 +9037,20 @@ function subagentLaunchTargets(toolName, input) {
         let tasks = Array.isArray(record.tasks) ? record.tasks : [];
         if (typeof record.tasks === 'string') {
             // Hermes parses tasks sent as a JSON string, as small models do.
+            let parsed = null;
             try {
-                const parsed = JSON.parse(record.tasks);
-                if (Array.isArray(parsed)) {
-                    tasks = parsed;
-                    parsedTasks.push([record, parsed]);
-                }
+                if (record.tasks.trim())
+                    parsed = JSON.parse(record.tasks);
             }
             catch {
                 // Python may still parse it (NaN, Infinity): refused below.
+                unreadableTasks = true;
             }
-            if (tasks.length === 0 && record.tasks.trim())
+            if (Array.isArray(parsed)) {
+                tasks = parsed;
+                parsedTasks.push([record, parsed]);
+            }
+            else if (parsed !== null)
                 unreadableTasks = true;
         }
         if (tasks.length > 0)
@@ -9065,8 +9068,13 @@ function subagentLaunchTargets(toolName, input) {
         }
     }
     // A batch this check cannot read would reach Hermes without the block.
-    if (unreadableTasks)
-        return { targets: [], writeBack: () => { } };
+    if (unreadableTasks) {
+        return {
+            targets: [],
+            writeBack: () => { },
+            refusal: 'delegate_task `tasks` is a string that is not a JSON array; send the tasks as an array'
+        };
+    }
     // Hermes trims and lowercases the action. A control action that carries
     // no task, goal or prompt starts nothing; any other is guarded like a launch.
     const named = records.find((record) => typeof record.action === 'string');
@@ -10561,7 +10569,9 @@ const executeBeforeHandler = async (input) => {
         ? subagentLaunchTargets(toolName, input)
         : null;
     if (launch) {
-        const injection = await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
+        const injection = launch.refusal
+            ? { ok: false, reason: launch.refusal }
+            : await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
@@ -10995,7 +11005,9 @@ export async function handleHookEvent(event) {
             ? subagentLaunchTargets(toolNameRaw, toolInput)
             : null;
         if (launch) {
-            const injection = await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
+            const injection = launch.refusal
+                ? { ok: false, reason: launch.refusal }
+                : await guardSubagentPromptInjection(launch.targets, config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
