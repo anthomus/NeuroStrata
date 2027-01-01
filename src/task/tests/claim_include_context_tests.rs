@@ -173,6 +173,17 @@ async fn a_claim_without_context_is_smaller_by_the_block() {
     let lean: Value = serde_json::from_str(&lean_text).unwrap_or_else(|_| panic!("{lean_text}"));
     assert_eq!(full["claimed"], json!(true), "{full_text}");
     assert_eq!(lean["claimed"], json!(true), "{lean_text}");
+    // Both take the task (not a holder's repeat, which is short anyway).
+    assert_eq!(
+        full["transition"]["to"],
+        json!("in_progress"),
+        "{full_text}"
+    );
+    assert_eq!(
+        lean["transition"]["to"],
+        json!("in_progress"),
+        "{lean_text}"
+    );
     assert!(
         lean.get("subagent_prompt_injection").is_none(),
         "{lean_text}"
@@ -250,7 +261,9 @@ async fn a_claim_without_context_records_nothing_as_sent_for_a_reported_session(
     let block = full["subagent_prompt_injection"]
         .as_str()
         .unwrap_or_default();
-    assert!(block.contains("Run the parser tests"), "{full}");
+    // The rule arrives whole, in both fields.
+    let whole = "Run the parser tests before every push.";
+    assert!(block.contains(whole), "{full}");
     let rules = full["auto_retrieved_context"]["golden_rules"].to_string();
-    assert!(rules.contains("Run the parser tests"), "{full}");
+    assert!(rules.contains(whole) && rules.contains("\"g1\""), "{full}");
 }
