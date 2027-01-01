@@ -7,9 +7,9 @@ use super::HashSet;
 use super::HygieneRow;
 use super::HygieneTarget;
 use super::HygieneWrite;
+use super::LISTED_ROWS_BY_KEY;
 use super::LadybugStore;
 use super::LinkTargets;
-use super::MemoryPayload;
 use super::PrefetchedView;
 use super::QUARANTINE_NAMESPACE;
 use super::READ_TURN_BUDGET;
@@ -39,6 +39,7 @@ use super::reject_quarantine_namespace;
 use super::relation_key;
 use super::resolve_declared_targets;
 use super::resolved_link_types;
+use super::rows_where;
 use super::short_id_names_one;
 use super::split_scoped_id;
 use super::table_exists_checked;
@@ -1838,32 +1839,27 @@ pub(super) fn list_rows_in(
     where_parts.extend(conditions);
     let where_clause = where_parts.join(" AND ");
 
-    let query = format!(
-        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace",
-        where_clause
-    );
+    // A filtered listing tries by key first; above LISTED_ROWS_BY_KEY matches
+    // it pays an extra id scan, then the whole-row scan. A whole namespace is
+    // one scan.
+    let filtered = conditioned || listings.iter().any(|listing| listing.by_type);
+    let by_key = if filtered { LISTED_ROWS_BY_KEY } else { 0 };
 
-    let result = conn.query(&query)?;
-
-    for row in result {
-        let row = row.row_result()?;
-        let text = |index: usize| format!("{}", row[index]);
-        let row_namespace = text(8);
+    for row in rows_where(conn, &where_clause, by_key)? {
+        let (id, row_namespace, payload) = row?;
         let Some(i) = scopes.iter().position(|s| s.namespace == row_namespace) else {
             continue;
         };
         let namespace = &scopes[i].namespace;
         let listing = &mut listings[i];
-        let (id, memory_type) = (text(0), text(3));
-        let metadata_val: Value = parse_metadata_or_warn(&text(7), "metadata");
 
         // Wave 2.1 row filter: same generation-scoped reachability the
         // search path applies, so diagnostics never see superseded rows.
         if is_active_scoped_row(
             &id,
             namespace,
-            &memory_type,
-            &metadata_val,
+            &payload.memory_type,
+            &payload.metadata,
             &listing.by_source,
             &listing.active_set,
             listing.max_code_gen,
@@ -1874,22 +1870,14 @@ pub(super) fn list_rows_in(
         }
 
         let dedup_type = if listing.by_type {
-            memory_type.clone()
+            payload.memory_type.clone()
         } else {
             String::new()
         };
         let sr = SearchResult {
             id: id.clone(),
             score: 0.0,
-            payload: MemoryPayload {
-                content: text(1),
-                user_id: text(2),
-                memory_type,
-                agent_name: Some(text(4)),
-                location: text(5),
-                location_lines: text(6),
-                metadata: metadata_val,
-            },
+            payload,
             evidence: None,
         };
 

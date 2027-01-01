@@ -2,6 +2,7 @@ use super::Arc;
 use super::Connection;
 use super::GraphName;
 use super::KnownIds;
+use super::LISTED_ROWS_BY_KEY;
 use super::LadybugStore;
 use super::ManagedBatchAccumulator;
 use super::MemoryPayload;
@@ -36,9 +37,12 @@ use super::prevalidate_registry_shacl;
 use super::reject_embedded_namespace;
 use super::resolve_target_on_write;
 use super::rollback_or_report_action;
+use super::rows_where;
 use super::strip_vault_provenance;
 use super::table_exists_checked;
 use super::validate_managed_payload;
+#[cfg(test)]
+use crate::store::ladybug::fault_injection;
 
 /// One row address as the caller spelled it and the exact spelling its owning
 /// namespace gives it. The action transaction resolves which spelling names a
@@ -62,139 +66,49 @@ impl LadybugStore {
         }
         let namespace_owned = namespace.to_string();
         let loaded = self
-            .with_conn(
-                move |conn: &Connection| -> Result<OntologyLoad> {
-                    let safe_ns = escape_ladybug_string(&namespace_owned);
-                    let mut registry = None;
-                    if let Some((id, payload)) = active_registry_row_in_conn(
-                        conn,
-                        &namespace_owned,
-                        chrono::Utc::now().timestamp(),
-                    )? {
-                        // Registry authority is shared with the catalog. Read/ambiguity
-                        // errors fail this load so the outer refresh path preserves the
-                        // last good cache instead of silently dropping registry input.
-                        registry = Some((id, payload.metadata));
-                    }
+            .with_conn(move |conn: &Connection| -> Result<OntologyLoad> {
+                let safe_ns = escape_ladybug_string(&namespace_owned);
+                // Registry authority is shared with the catalog. Read/ambiguity
+                // errors fail this load so the outer refresh path preserves the
+                // last good cache instead of silently dropping registry input.
+                let registry = active_registry_row_in_conn(
+                    conn,
+                    &namespace_owned,
+                    chrono::Utc::now().timestamp(),
+                )?
+                .map(|(id, payload)| (id, payload.metadata));
+                if fault_injected!(OntologyRowsRead) {
+                    anyhow::bail!("reading the ontology rows failed (injected)");
+                }
 
-                    let mut actions = Vec::new();
-                    let action_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'action_type' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns
-                    );
-                    if let Ok(rows) = conn.query(&action_query) {
-                        for row in rows {
-                            let row = row.row_result()?;
-                            let id = format!("{}", row[0]);
-                            let content = format!("{}", row[1]);
-                            let user_id = format!("{}", row[2]);
-                            let agent_name_str = format!("{}", row[3]);
-                            let location = format!("{}", row[4]);
-                            let location_lines = format!("{}", row[5]);
-                            let meta_str = format!("{}", row[6]);
-                            let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            actions.push((
-                                id,
-                                MemoryPayload {
-                                    content,
-                                    user_id,
-                                    memory_type: "action_type".to_string(),
-                                    agent_name: if agent_name_str.is_empty()
-                                        || agent_name_str == "unknown"
-                                    {
-                                        None
-                                    } else {
-                                        Some(agent_name_str)
-                                    },
-                                    location,
-                                    location_lines,
-                                    metadata,
-                                },
-                            ));
-                        }
+                // Most projects hold few such rows or none, and the engine
+                // reads every returned column for the whole scan: ids first.
+                // Ontology rows are authoritative index input: a failed read
+                // keeps the last good cache instead of silently refreshing as
+                // if the namespace had no such rows.
+                let mut actions = Vec::new();
+                let mut concepts = Vec::new();
+                let mut ontologies = Vec::new();
+                let condition = format!(
+                    "m.namespace = '{safe_ns}' AND m.memory_type IN ['action_type', 'concept', '{ONTOLOGY_MEMORY_TYPE}']"
+                );
+                for row in rows_where(conn, &condition, LISTED_ROWS_BY_KEY)? {
+                    let (id, _, mut payload) = row?;
+                    payload.agent_name = payload
+                        .agent_name
+                        .filter(|name| !name.is_empty() && name != "unknown");
+                    if payload.metadata.is_null() {
+                        payload.metadata = serde_json::json!({});
                     }
-
-                    let mut concepts = Vec::new();
-                    let concept_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'concept' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns
-                    );
-                    if let Ok(rows) = conn.query(&concept_query) {
-                        for row in rows {
-                            let row = row.row_result()?;
-                            let id = format!("{}", row[0]);
-                            let content = format!("{}", row[1]);
-                            let user_id = format!("{}", row[2]);
-                            let agent_name_str = format!("{}", row[3]);
-                            let location = format!("{}", row[4]);
-                            let location_lines = format!("{}", row[5]);
-                            let meta_str = format!("{}", row[6]);
-                            let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-                            concepts.push((
-                                id,
-                                MemoryPayload {
-                                    content,
-                                    user_id,
-                                    memory_type: "concept".to_string(),
-                                    agent_name: if agent_name_str.is_empty()
-                                        || agent_name_str == "unknown"
-                                    {
-                                        None
-                                    } else {
-                                        Some(agent_name_str)
-                                    },
-                                    location,
-                                    location_lines,
-                                    metadata,
-                                },
-                            ));
-                        }
+                    match payload.memory_type.as_str() {
+                        "concept" => concepts.push((id, payload)),
+                        "action_type" => actions.push((id, payload)),
+                        _ => ontologies.push((id, payload)),
                     }
+                }
 
-                    // Ontology rows are authoritative index input: a failed
-                    // read keeps the last good cache instead of silently
-                    // refreshing as if the namespace had no ontology rows.
-                    let mut ontologies = Vec::new();
-                    let ontology_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns, ONTOLOGY_MEMORY_TYPE
-                    );
-                    for row in conn.query(&ontology_query)? {
-                        let row = row.row_result()?;
-                        let id = format!("{}", row[0]);
-                        let content = format!("{}", row[1]);
-                        let user_id = format!("{}", row[2]);
-                        let agent_name_str = format!("{}", row[3]);
-                        let location = format!("{}", row[4]);
-                        let location_lines = format!("{}", row[5]);
-                        let meta_str = format!("{}", row[6]);
-                        let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
-                            .unwrap_or_else(|_| serde_json::json!({}));
-                        ontologies.push((
-                            id,
-                            MemoryPayload {
-                                content,
-                                user_id,
-                                memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
-                                agent_name: if agent_name_str.is_empty()
-                                    || agent_name_str == "unknown"
-                                {
-                                    None
-                                } else {
-                                    Some(agent_name_str)
-                                },
-                                location,
-                                location_lines,
-                                metadata,
-                            },
-                        ));
-                    }
-
-                    Ok((registry, actions, concepts, ontologies))
-                },
-            )
+                Ok((registry, actions, concepts, ontologies))
+            })
             .await;
         let (registry, action_rows, concept_rows, ontology_rows) = match loaded {
             Ok(loaded) => loaded,
@@ -329,12 +243,13 @@ impl LadybugStore {
             idx.is_symmetric("RELATES_TO"),
             idx.closure_governs("global", &[], &global_budget),
         );
-        // Insert into per-namespace map (read-modify-write on ArcSwap).
-        let cur = self.ontology.load();
-        let mut map: std::collections::BTreeMap<String, crate::rdf::OntologyIndex> =
-            (**cur).clone();
-        map.insert(namespace.to_string(), idx);
-        self.ontology.store(std::sync::Arc::new(map));
+        // Insert into the per-namespace map. `rcu` retries on a concurrent
+        // publish, so a refresh of another namespace is never lost.
+        self.ontology.rcu(|cur| {
+            let mut map = (**cur).clone();
+            map.insert(namespace.to_string(), idx.clone());
+            map
+        });
     }
 
     /// Get the cached ontology index for a namespace, building on demand (empty if missing).

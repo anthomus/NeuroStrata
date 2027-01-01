@@ -59,6 +59,12 @@ pub enum Fault {
     /// The managed ontology projection sync fails after a relocate has
     /// dropped the source and added the destination projection.
     OntologyProjectionSync,
+    /// A read by key in `rows_where` does not return the first id its scan
+    /// found, as a row deleted between the two reads would be.
+    KeyedRowMissing,
+    /// The ontology refresh's read of action types, concepts and ontology
+    /// rows fails after the registry row was read.
+    OntologyRowsRead,
 }
 
 type Plan = Arc<Mutex<Vec<Fault>>>;

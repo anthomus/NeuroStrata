@@ -16130,8 +16130,9 @@ async fn handle_search_memory_result(
 ///
 /// An existing namespace wins on a case-insensitive match and keeps the
 /// spelling it was stored with; a genuinely new name is left exactly as the
-/// caller wrote it. Listing namespaces costs about two milliseconds, so this
-/// runs on every call rather than being cached and going stale.
+/// caller wrote it. An exact registered name takes one read by key. Any other
+/// name, or a refused read, goes through the list, which is read every time
+/// rather than cached and going stale.
 /// Validate a caller-supplied namespace with the canonical DR-1 rule before
 /// `resolve_namespace` consults the catalog (issue #412). Every server entry
 /// point calls this first; the resolver's case-insensitive result is still
@@ -16189,6 +16190,20 @@ async fn resolve_namespace_reads(
     requested: &str,
     strict: bool,
 ) -> anyhow::Result<String> {
+    // An exact name always wins, so a registry row at the name's own id
+    // settles it in one read. A busy store would refuse the listing as well,
+    // so that error goes back to the caller without a second wait; any other
+    // failed probe proves nothing, and the listing still answers.
+    match store.is_registered_namespace(requested).await {
+        Ok(true) => return Ok(requested.to_string()),
+        Ok(false) => {}
+        Err(error) if crate::store::ladybug::is_store_busy(&error) => return Err(error),
+        Err(error) => tracing::warn!(
+            namespace = requested,
+            error = %error,
+            "namespace probe failed; listing namespaces instead"
+        ),
+    }
     let existing = store.list_namespaces().await?;
     // An exact name always wins. Only when nothing matches exactly does
     // case decide, so a caller naming a namespace that really exists is
@@ -22609,6 +22624,11 @@ mod tests {
             0,
             "format validation must run before resolve_namespace consults the store"
         );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "format validation must run before resolve_namespace probes the store"
+        );
     }
 
     #[tokio::test]
@@ -22626,6 +22646,11 @@ mod tests {
             0,
             "memories_for_file consulted catalog"
         );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "memories_for_file probed the catalog"
+        );
 
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -22636,6 +22661,11 @@ mod tests {
             mock.list_namespaces_calls(),
             0,
             "get_snapshot consulted catalog"
+        );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "get_snapshot probed the catalog"
         );
     }
 
@@ -23381,6 +23411,11 @@ mod tests {
             mock.list_namespaces_calls(),
             0,
             "format validation must run before resolve_namespace consults the store"
+        );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "format validation must run before resolve_namespace probes the store"
         );
     }
 

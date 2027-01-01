@@ -29,6 +29,8 @@ use super::reserve_normative_and_expansion_slots;
 use super::reserve_normative_slots;
 use super::row_flag_true;
 use super::split_scoped_id;
+#[cfg(test)]
+use crate::store::ladybug::fault_injection;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
@@ -224,33 +226,205 @@ impl SearchRowFilter {
 
 /// Reads rows by primary key, one index lookup per id: `m.id IN [...]` would
 /// scan the table. Ids without a row (in `namespace`, when given) are absent.
+///
+/// The ids go out `KEY_READ_BATCH` at a time, which bounds the statement's text.
 pub(super) fn rows_by_id<'a>(
     conn: &Connection,
     namespace: Option<&str>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<HashMap<String, MemoryPayload>> {
-    let mut seen = HashSet::new();
-    let id_list = ids
-        .into_iter()
-        .filter(|id| seen.insert(*id))
-        .map(|id| format!("'{}'", escape_ladybug_string(id)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if id_list.is_empty() {
-        return Ok(HashMap::new());
-    }
+    rows_by_id_counting(conn, namespace, ids, &mut 0)
+}
+
+/// [`rows_by_id`], adding one to `queries` for each statement it runs.
+pub(super) fn rows_by_id_counting<'a>(
+    conn: &Connection,
+    namespace: Option<&str>,
+    ids: impl IntoIterator<Item = &'a str>,
+    queries: &mut usize,
+) -> Result<HashMap<String, MemoryPayload>> {
     let in_namespace = namespace.map_or(String::new(), |namespace| {
         format!(" AND m.namespace = '{}'", escape_ladybug_string(namespace))
     });
     let mut rows = HashMap::new();
-    for row in conn.query(&format!(
-        "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
-    ))? {
-        let row = row.row_result()?;
-        rows.insert(format!("{}", row[0]), payload_of_row(&row));
+    for id_list in key_read_batches(ids) {
+        *queries += 1;
+        for row in conn.query(&format!(
+            "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
+        ))? {
+            let row = row.row_result()?;
+            rows.insert(format!("{}", row[0]), payload_of_row(&row));
+        }
     }
     Ok(rows)
 }
+
+/// The most ids one read by key names.
+pub(super) const KEY_READ_BATCH: usize = 500;
+
+/// The distinct ids as lists for `UNWIND [...]`, `KEY_READ_BATCH` in each.
+pub(super) fn key_read_batches<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let quoted: Vec<String> = ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect();
+    quoted
+        .chunks(KEY_READ_BATCH)
+        .map(|batch| batch.join(", "))
+        .collect()
+}
+
+/// Whether JSON text spells a character as `\uXXXX`, or a slash as `\/`, so that
+/// it can hold a name that is not found in it as written. An escaped backslash
+/// before a `u`, as in a Windows path, is not one.
+pub(super) fn has_optional_escape(json: &str) -> bool {
+    let mut bytes = json.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' && matches!(bytes.next(), Some(b'u' | b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The most rows a filtered listing reads by key. At 650 rows that takes half
+/// the time of one scan for whole rows; every further row adds a lookup.
+pub(super) const LISTED_ROWS_BY_KEY: usize = 1500;
+
+/// Id, namespace and payload of each row.
+pub(super) type RowIter<'a> =
+    Box<dyn Iterator<Item = Result<(String, String, MemoryPayload)>> + 'a>;
+
+/// The rows that match `condition`, for a caller inside a store turn.
+///
+/// The engine reads every returned column for the whole scan, also of the rows
+/// the condition leaves out. So the scan returns ids only and the rows are read
+/// by key. When more than `by_key` match, that is slower than a second scan,
+/// for whole rows, which is then used instead. No write
+/// can come between the two reads: the turn keeps writers out, so a scanned id
+/// the read by key does not return is an error, not a row to leave out.
+pub(super) fn rows_where<'a>(
+    conn: &'a Connection,
+    condition: &str,
+    by_key: usize,
+) -> Result<RowIter<'a>> {
+    if by_key > 0 {
+        let mut keys = Vec::new();
+        for row in conn.query(&format!(
+            "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.namespace LIMIT {}",
+            by_key + 1
+        ))? {
+            let row = row.row_result()?;
+            keys.push((format!("{}", row[0]), format!("{}", row[1])));
+        }
+        if keys.len() <= by_key {
+            let mut found = rows_by_id(conn, None, keys.iter().map(|(id, _)| id.as_str()))?;
+            if fault_injected!(KeyedRowMissing)
+                && let Some((id, _)) = keys.first()
+            {
+                found.remove(id);
+            }
+            return Ok(Box::new(keys.into_iter().map(
+                move |(id, namespace)| match found.remove(&id) {
+                    Some(row) => Ok((id, namespace, row)),
+                    None => Err(anyhow::anyhow!(
+                        "the row '{id}' matched, but no row has that id"
+                    )),
+                },
+            )));
+        }
+    }
+    let query = format!(
+        "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace"
+    );
+    Ok(Box::new(conn.query(&query)?.map(|row| {
+        let row = row.row_result()?;
+        Ok((
+            format!("{}", row[0]),
+            format!("{}", row[8]),
+            payload_of_row(&row),
+        ))
+    })))
+}
+
+/// The rows of the exact-name pre-pass that carry one of `targets` as their
+/// location, content or a top-level metadata string, ignoring case.
+///
+/// Whole rows are read for these only. The scan passes over every searchable
+/// row of the namespace, so it leaves out each content too long to equal a
+/// target, and it looks for the target in the metadata's text before it parses
+/// any: the text also holds the keys, which are not matches.
+///
+/// All of them or an error: part of them must not pass for all.
+pub(super) fn exact_name_candidates(
+    conn: &Connection,
+    condition: &str,
+    targets: &[String],
+) -> Result<Vec<(String, MemoryPayload)>> {
+    let names: Vec<String> = targets.iter().map(|t| t.to_lowercase()).collect();
+    // As the metadata's text spells them: quoted, specials escaped. A capital
+    // sigma's lowercase depends on the letter before it, and in the text that
+    // can be the `n` of an escaped line break: both forms count as one.
+    let in_json: Vec<String> = names
+        .iter()
+        .map(|name| Value::String(name.replace('ς', "σ")).to_string())
+        .collect();
+    let has_sigma = in_json.iter().any(|name| name.contains('σ'));
+    // Lowercasing never shortens a text, so a longer content cannot match.
+    let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let query = format!(
+        "MATCH (m:Memory) WHERE {condition} RETURN m.id, m.location, m.metadata, m.content IS NOT NULL AND size(m.content) > {longest}, CASE WHEN size(m.content) <= {longest} THEN m.content ELSE NULL END"
+    );
+    let mut ids = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let is_name = |value: &lbug::Value| names.contains(&format!("{value}").to_lowercase());
+        let in_metadata = || {
+            let text = format!("{}", row[2]);
+            if !has_optional_escape(&text) {
+                let mut lower = text.to_lowercase();
+                if has_sigma {
+                    lower = lower.replace('ς', "σ");
+                }
+                if !in_json.iter().any(|name| lower.contains(name)) {
+                    return false;
+                }
+            }
+            parse_metadata_or_warn(&text, "metadata")
+                .as_object()
+                .is_some_and(|fields| {
+                    fields
+                        .values()
+                        .filter_map(Value::as_str)
+                        .any(|value| names.contains(&value.to_lowercase()))
+                })
+        };
+        // The text left out formats as an empty one, which a blank query asks for.
+        let too_long = row_flag_true(&row[3]);
+        if is_name(&row[1]) || (!too_long && is_name(&row[4])) || in_metadata() {
+            ids.push(format!("{}", row[0]));
+        }
+    }
+    let mut rows = rows_by_id(conn, None, ids.iter().map(String::as_str))?;
+    #[cfg(test)]
+    if targets.iter().any(|t| t == EXACT_NAME_READ_FAILS) {
+        rows.clear();
+    }
+    ids.into_iter()
+        .map(|id| match rows.remove(&id) {
+            Some(payload) => Ok((id, payload)),
+            None => Err(anyhow::anyhow!(
+                "the row '{id}' matched, but no row has that id"
+            )),
+        })
+        .collect()
+}
+
+/// Tests only: a search for this name loses the rows its exact-name scan found.
+#[cfg(test)]
+pub(super) const EXACT_NAME_READ_FAILS: &str = "exact name whose read fails";
 
 /// Brings rows picked in an earlier store turn up to date: each gets its
 /// current payload, and a row that is gone is dropped. So is a row that
@@ -613,23 +787,16 @@ pub(super) async fn search_inner_with_prefilter(
                     }
                     // `NOT NULL IN [...]` is NULL, so a row without a type
                     // needs its own clause to stay findable by name.
-                    let exact_q = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{}]) RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns, excluded_types_str
+                    let candidates = exact_name_candidates(
+                        conn,
+                        &format!(
+                            "m.namespace = '{safe_ns}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{excluded_types_str}])"
+                        ),
+                        &targets,
                     );
-                    match conn.query(&exact_q) {
+                    match candidates {
                         Ok(rows) => {
-                            for row in rows {
-                                let row = match row.row_result() {
-                                    Ok(row) => row,
-                                    Err(e) => {
-                                        // Disposition: mirror this query's failure handling (warn, no further rows).
-                                        tracing::warn!("query failed: {e}");
-                                        break;
-                                    }
-                                };
-                                let id: String = format!("{}", row[0]);
-                                let payload = payload_of_row(&row);
+                            for (id, payload) in rows {
                                 if row_filter.excludes(&payload, now) { continue; }
                                 // ns-748: exact pre-pass must honor active generation /
                                 // scoped-row filtering like the vector scan, so
@@ -672,7 +839,9 @@ pub(super) async fn search_inner_with_prefilter(
                                 });
                             }
                         }
-                        Err(e) => { tracing::warn!("query failed: {e}"); }
+                        Err(e) => {
+                            tracing::warn!("exact-name search failed, going on without it: {e}");
+                        }
                     }
                 }
 

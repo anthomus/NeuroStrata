@@ -61,6 +61,9 @@ pub struct MockStore {
     /// How many times `list_namespaces` was called. Handlers that must reject
     /// caller input before touching the store assert this stays zero.
     list_namespaces_calls: AtomicUsize,
+    /// How many times `is_registered_namespace` was called, for the same
+    /// assertion.
+    registered_namespace_probes: AtomicUsize,
     /// How many times `upsert` was called. Rejection tests assert a refused
     /// call could not have mutated anything.
     upsert_calls: AtomicUsize,
@@ -125,6 +128,7 @@ impl MockStore {
             typed_pair_omitted: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
+            registered_namespace_probes: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
             get_calls: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
@@ -225,6 +229,11 @@ impl MockStore {
     /// The number of `list_namespaces` calls this store has served.
     pub fn list_namespaces_calls(&self) -> usize {
         self.list_namespaces_calls.load(Ordering::SeqCst)
+    }
+
+    /// The number of `is_registered_namespace` calls this store has served.
+    pub fn registered_namespace_probes(&self) -> usize {
+        self.registered_namespace_probes.load(Ordering::SeqCst)
     }
 
     /// The number of `get` calls this store has served.
@@ -904,6 +913,12 @@ impl VectorStore for MockStore {
         };
         out.sort();
         Ok(out)
+    }
+
+    async fn is_registered_namespace(&self, _namespace: &str) -> Result<bool> {
+        self.registered_namespace_probes
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(false)
     }
 
     async fn list_namespaces(&self) -> Result<Vec<String>> {

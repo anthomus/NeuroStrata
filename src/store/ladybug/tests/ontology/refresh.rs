@@ -1,5 +1,6 @@
 use super::*;
-use crate::store::ladybug::tests::common::{delete_row_raw, rule_payload};
+use crate::store::ladybug::tests::common::{delete_row_raw, retired_test_payload, rule_payload};
+use crate::store::ladybug::tests::ontology::FaultGuard;
 use crate::store::ladybug::tests::ontology::support::{
     OWL, ontology_payload, ontology_row_metadata, rule_shape, seed_registry_row, seed_row,
     set_row_metadata, test_store,
@@ -463,6 +464,139 @@ async fn refresh_ontology_loads_v2_entries() {
     assert!(idx.expand_domain("auth").contains(&"tls".to_string()));
 }
 
+/// Read by key or in one scan, a listing is the same rows.
+#[tokio::test]
+async fn rows_read_by_key_are_the_rows_one_scan_returns() {
+    let dir = std::env::temp_dir().join(format!("ns-rows-where-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("probe").await.expect("create the schema");
+    for (namespace, id, memory_type) in [
+        ("probe", "a", "task"),
+        ("probe", "b", "task"),
+        ("probe", "c", "task"),
+        ("probe", "d", "fact"),
+        ("other", "e", "task"),
+    ] {
+        let mut row = retired_test_payload(memory_type, "owner", json!({"title": id}));
+        row.content = format!("text of {id}");
+        row.location = format!("src/{id}.rs");
+        store
+            .upsert(namespace, id, vec![1.0, 0.0, 0.0, 0.0], row)
+            .await
+            .unwrap();
+    }
+    // One scan; by key, with room to spare and exactly full; too many.
+    for by_key in [0, 10, 3, 2] {
+        let mut rows = store
+            .with_conn(move |conn| {
+                rows_where(
+                    conn,
+                    "m.namespace = 'probe' AND m.memory_type = 'task'",
+                    by_key,
+                )?
+                .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        let ids: Vec<&str> = rows.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"], "by_key {by_key}");
+        for (id, namespace, row) in &rows {
+            assert_eq!(namespace, "probe", "{id}, by_key {by_key}");
+            let alone = store.get("probe", id).await.unwrap().unwrap().1;
+            assert_eq!(
+                serde_json::to_value(row).unwrap(),
+                serde_json::to_value(alone).unwrap(),
+                "{id}, by_key {by_key}"
+            );
+        }
+    }
+}
+
+/// The short way for `resolve_namespace`: it may only answer yes for the
+/// exact spelling, or a case variant would be used as given.
+#[tokio::test]
+async fn only_the_exact_name_of_a_namespace_is_registered() {
+    let dir = std::env::temp_dir().join(format!("ns-registered-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("Probe").await.expect("create the schema");
+    let row = |metadata| MemoryPayload {
+        content: "text".to_string(),
+        user_id: "system".to_string(),
+        memory_type: "fact".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    let vector = vec![1.0, 0.0, 0.0, 0.0];
+    let registry = row(crate::registry::registry_metadata_v2(&[]));
+    let id = crate::registry::registry_row_id("Probe");
+    store
+        .upsert("Probe", &id, vector.clone(), registry)
+        .await
+        .unwrap();
+    store
+        .upsert("plain", "a-fact", vector, row(json!({})))
+        .await
+        .unwrap();
+    assert!(store.is_registered_namespace("Probe").await.unwrap());
+    for name in ["probe", "plain", "absent", "Pro'be"] {
+        assert!(
+            !store.is_registered_namespace(name).await.unwrap(),
+            "{name}"
+        );
+    }
+    // The exact name takes one read. The other spellings still go through the
+    // list of namespaces.
+    store
+        .read_attempts
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let reads = Arc::clone(&store.read_attempts);
+    let store: Arc<dyn VectorStore> = Arc::new(store);
+    // `plain` is spelled exactly but has no registry row: the probe proves
+    // nothing, so the list still answers.
+    for (asked, stored) in [
+        ("Probe", "Probe"),
+        ("probe", "Probe"),
+        ("PLAIN", "plain"),
+        ("plain", "plain"),
+    ] {
+        assert_eq!(
+            crate::server::resolve_namespace(&store, asked).await,
+            stored
+        );
+        let expected = if asked == stored && stored == "Probe" {
+            1
+        } else {
+            2
+        };
+        let taken = reads.swap(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(taken, expected, "{asked}");
+    }
+
+    // A busy store refuses the probe, and the listing would wait as long
+    // again: one resolution costs one refused read. `resolve_namespace` then
+    // keeps the name as given; the strict form reports the busy store.
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let held = VectorStore::as_any(store.as_ref())
+        .downcast_ref::<LadybugStore>()
+        .unwrap()
+        .hold_turn_for_tests()
+        .await;
+    assert_eq!(
+        crate::server::resolve_namespace(&store, "probe").await,
+        "probe"
+    );
+    assert_eq!(reads.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    let refused = crate::server::try_resolve_namespace(&store, "Probe")
+        .await
+        .expect_err("a busy probe is an error");
+    assert!(is_store_busy(&refused), "{refused:#}");
+    assert_eq!(reads.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    drop(held);
+}
+
 #[tokio::test]
 async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
@@ -572,4 +706,194 @@ async fn refresh_ontology_keeps_cached_index_on_ambiguous_registry_rows() {
         idx.expand_domain("auth").contains(&"tls".to_string()),
         "ambiguous registry rows must keep the seeded domain tree"
     );
+}
+
+/// A registry with one domain tree, an action type and a concept in `probe`,
+/// refreshed once so the cache holds all three.
+async fn store_with_a_cached_ontology() -> (std::path::PathBuf, LadybugStore) {
+    let dir = std::env::temp_dir().join(format!("ns-ontology-rows-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("probe").await.expect("create the schema");
+    let entries =
+        vec![json!({"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":null})];
+    let registry = MemoryPayload {
+        content: crate::registry::registry_content("probe"),
+        user_id: "system".to_string(),
+        memory_type: "fact".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: crate::registry::registry_metadata_v2(&entries),
+    };
+    let registry_id = crate::registry::registry_row_id("probe");
+    store
+        .upsert("probe", &registry_id, vec![1.1, 0.0, 0.0, 0.0], registry)
+        .await
+        .unwrap();
+    store
+        .upsert(
+            "probe",
+            "act-1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            action_type_row("reset-loop"),
+        )
+        .await
+        .unwrap();
+    let concept = MemoryPayload {
+        content: "Widgets".to_string(),
+        user_id: "system".to_string(),
+        memory_type: "concept".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({"concept": {"slug": "widgets", "pref_label": "Widgets"}}),
+    };
+    store
+        .upsert("probe", "concept-1", vec![0.4, 0.3, 0.2, 0.1], concept)
+        .await
+        .unwrap();
+    store.refresh_ontology("probe").await;
+    assert_cached_ontology_is_whole(&store, "the successful refresh seeds the cache");
+    (dir, store)
+}
+
+fn action_type_row(slug: &str) -> MemoryPayload {
+    MemoryPayload {
+        content: format!("Action definition: {slug}"),
+        user_id: "system".to_string(),
+        memory_type: "action_type".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "action_type": {
+                "slug": slug,
+                "title": "Reset Loop",
+                "description": "Reset cooling loop",
+                "required_role": "editor",
+                "parameters": {
+                    "note": {"param_type": "string", "required": true}
+                },
+                "submission_criteria": [],
+                "effects": [{
+                    "op": "upsert_memory",
+                    "memory_type": "fact",
+                    "content_template": "Loop reset: {{note}}",
+                    "metadata_template": {"domain": "ops"}
+                }]
+            }
+        }),
+    }
+}
+
+fn assert_cached_ontology_is_whole(store: &LadybugStore, why: &str) {
+    let idx = store.get_ontology("probe");
+    assert_eq!(
+        idx.canonical_slug("authentication"),
+        Some("auth".to_string()),
+        "{why}: domains"
+    );
+    assert!(
+        idx.action_types.contains_key("reset-loop"),
+        "{why}: action types"
+    );
+    assert!(idx.concepts.contains_key("widgets"), "{why}: concepts");
+}
+
+/// A row the scan found but the read by key did not return is an error, not
+/// a row left out: a listing that lost one must not look complete.
+#[tokio::test]
+async fn a_listing_fails_when_a_row_read_by_key_is_missing() {
+    let (_dir, store) = store_with_a_cached_ontology().await;
+    for id in ["t1", "t2"] {
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("task", "owner", json!({"title": id})),
+            )
+            .await
+            .unwrap();
+    }
+    {
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::KeyedRowMissing]);
+        let refused = store.list("probe", None, Some("task")).await;
+        let error = refused.expect_err("a listing that lost a row is an error");
+        assert!(
+            format!("{error:#}").contains("no row has that id"),
+            "{error:#}"
+        );
+        // The ontology refresh reads the same way: it fails, and the last
+        // good index stays.
+        store.refresh_ontology("probe").await;
+        assert_cached_ontology_is_whole(&store, "a refresh that lost a row");
+    }
+    let listed = store.list("probe", None, Some("task")).await.unwrap();
+    assert_eq!(listed.len(), 2);
+}
+
+/// The registry row is read, then the read of action types and concepts
+/// fails: the refresh keeps the cached index, for a direct refresh and for the
+/// refresh a later write runs.
+#[tokio::test]
+async fn refresh_ontology_keeps_actions_and_concepts_when_their_read_fails() {
+    let (_dir, store) = store_with_a_cached_ontology().await;
+    {
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyRowsRead]);
+        store.refresh_ontology("probe").await;
+        assert_cached_ontology_is_whole(&store, "a failed direct refresh");
+        store
+            .upsert(
+                "probe",
+                "act-2",
+                vec![0.2, 0.1, 0.3, 0.4],
+                action_type_row("drain-loop"),
+            )
+            .await
+            .unwrap();
+        assert_cached_ontology_is_whole(&store, "the failed refresh after a write");
+        assert!(
+            !store
+                .get_ontology("probe")
+                .action_types
+                .contains_key("drain-loop"),
+            "the failed refresh published nothing"
+        );
+    }
+    store.refresh_ontology("probe").await;
+    assert!(
+        store
+            .get_ontology("probe")
+            .action_types
+            .contains_key("drain-loop"),
+        "the next good refresh catches up"
+    );
+    assert_cached_ontology_is_whole(&store, "the next good refresh");
+}
+
+/// Refreshes of different namespaces that publish at the same time all land
+/// in the cache. A smoke test, not a proof: the publishes run on their own
+/// tasks, and without the atomic update it fails only when two of them
+/// interleave between reading and storing the map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_refreshes_of_different_namespaces_are_all_cached() {
+    let dir = std::env::temp_dir().join(format!("ns-ontology-rcu-{}", uuid::Uuid::new_v4()));
+    let store = Arc::new(LadybugStore::for_testing(&dir, 4).expect("open temp database"));
+    store.init("probe").await.expect("create the schema");
+    let namespaces: Vec<String> = (0..16).map(|i| format!("ns-{i}")).collect();
+    let refreshes: Vec<_> = namespaces
+        .iter()
+        .map(|ns| {
+            let (store, ns) = (Arc::clone(&store), ns.clone());
+            tokio::spawn(async move { store.refresh_ontology(&ns).await })
+        })
+        .collect();
+    for refresh in refreshes {
+        refresh.await.unwrap();
+    }
+    let cached = store.ontology.load();
+    for ns in &namespaces {
+        assert!(cached.contains_key(ns), "{ns}");
+    }
 }

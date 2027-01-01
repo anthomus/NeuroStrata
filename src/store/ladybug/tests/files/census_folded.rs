@@ -139,10 +139,10 @@ async fn the_folded_census_counts_exactly_like_the_batched_oracle() {
 
 /// The census is folded into the candidate queries, so the total work no
 /// longer grows with the hit set: a file governed by more memories than
-/// fit in one batch costs no census query at all, while the batched oracle
-/// would have needed one query per batch.
+/// fit in one batch costs one read of its few linked rows, while the batched
+/// oracle would have needed one query per batch.
 #[tokio::test]
-async fn the_folded_census_costs_no_query_for_the_hits_it_reads() {
+async fn the_folded_census_reads_the_linked_rows_once_for_all_its_hits() {
     let store = retired_test_store().await;
     let hit_count = LINKED_FILES_ID_BATCH + 3;
     for path in ["src/a.rs", "src/b.rs"] {
@@ -196,8 +196,8 @@ async fn the_folded_census_costs_no_query_for_the_hits_it_reads() {
     }
     assert_eq!(
         store.census_reads(),
-        0,
-        "the folded census ran no query of its own, however many hits there were"
+        1,
+        "the folded census read the linked rows once, however many hits there were"
     );
 }
 
@@ -245,57 +245,30 @@ async fn the_ranking_order_is_the_same_with_the_folded_census() {
     );
 }
 
-/// The fallback's census costs the same however many fallback hits there
-/// are.
+/// The fallback's census reads all links in one query and the linked rows
+/// `KEY_READ_BATCH` at a time.
 ///
-/// The fallback's fan-out used to be read in batches of 128 hit ids, so a
-/// corpus of 130 fallback hits cost two reads and a corpus of 260 cost
-/// three: the total work grew with the hit count. The fallback reads its
-/// fan-out in one query now, so both corpora cost the same.
+/// The fallback's fan-out used to be read in batches of 128 hit ids, so the
+/// total work grew with the hit count.
 #[tokio::test]
-async fn the_fallback_census_costs_the_same_however_many_fallback_hits_there_are() {
-    let small = retired_test_store().await;
-    fallback_corpus(&small, 130).await;
-    let small_hits = small
-        .memories_for_file(crate::traits::MemoriesForFileRequest {
-            namespace: "probe",
-            source: None,
-            path: "src/a.rs",
-            symbol: None,
-            include_ancestors: true,
-            memory_types: &["fact".to_string()],
-            exclude_ids: &[],
-            limit: 20,
-        })
-        .await
-        .expect("graph read succeeds");
-    assert_eq!(small_hits.len(), 20, "the page is bounded by the limit");
-
-    let big = retired_test_store().await;
-    fallback_corpus(&big, 260).await;
-    let big_hits = big
-        .memories_for_file(crate::traits::MemoriesForFileRequest {
-            namespace: "probe",
-            source: None,
-            path: "src/a.rs",
-            symbol: None,
-            include_ancestors: true,
-            memory_types: &["fact".to_string()],
-            exclude_ids: &[],
-            limit: 20,
-        })
-        .await
-        .expect("graph read succeeds");
-    assert_eq!(big_hits.len(), 20, "the page is bounded by the limit");
-
-    assert_eq!(
-        small.census_reads(),
-        big.census_reads(),
-        "the fallback census costs the same however many fallback hits there are"
-    );
-    assert!(
-        small.census_reads() <= 1,
-        "the fallback census costs one read, not one per batch of hits: {}",
-        small.census_reads()
-    );
+async fn the_fallback_census_reads_links_once_and_rows_in_batches() {
+    for (count, reads) in [(130, 2), (KEY_READ_BATCH + 1, 3)] {
+        let store = retired_test_store().await;
+        fallback_corpus(&store, count, true).await;
+        let hits = store
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
+            .await
+            .expect("graph read succeeds");
+        assert_eq!(hits.len(), 20, "the page is bounded by the limit");
+        assert_eq!(store.census_reads(), reads, "{count} fallback hits");
+    }
 }

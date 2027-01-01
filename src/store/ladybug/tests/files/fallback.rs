@@ -304,7 +304,7 @@ async fn the_fallback_census_counts_exactly_like_the_batched_oracle() {
         .upsert("probe", "probe::src/other.rs", vec![0.0; 4], payload)
         .await
         .unwrap();
-    fallback_corpus(&store, 3).await;
+    fallback_corpus(&store, 3, false).await;
     // One fallback hit reaches the file.
     store
             .with_conn(|conn| {
