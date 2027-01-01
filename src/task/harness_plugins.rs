@@ -6090,6 +6090,10 @@ mod tests {
             front.get("name"),
             Some(&serde_yaml::Value::from("NeuroStrata-Task-Agent"))
         );
+        assert_eq!(
+            front.get("description"),
+            claude_front_matter(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD).get("description")
+        );
         assert!(front.get("description").is_some());
         // The copy is written LF, whatever the shared file's line ends.
         assert!(!written.contains('\r'), "{written}");
