@@ -243,12 +243,13 @@ impl LadybugStore {
             idx.is_symmetric("RELATES_TO"),
             idx.closure_governs("global", &[], &global_budget),
         );
-        // Insert into per-namespace map (read-modify-write on ArcSwap).
-        let cur = self.ontology.load();
-        let mut map: std::collections::BTreeMap<String, crate::rdf::OntologyIndex> =
-            (**cur).clone();
-        map.insert(namespace.to_string(), idx);
-        self.ontology.store(std::sync::Arc::new(map));
+        // Insert into the per-namespace map. `rcu` retries on a concurrent
+        // publish, so a refresh of another namespace is never lost.
+        self.ontology.rcu(|cur| {
+            let mut map = (**cur).clone();
+            map.insert(namespace.to_string(), idx.clone());
+            map
+        });
     }
 
     /// Get the cached ontology index for a namespace, building on demand (empty if missing).
