@@ -13591,8 +13591,10 @@ pub async fn handle_task_complete(
     let mut registry_warnings: Vec<String> = Vec::new();
     let mut follow_up_created_ids: Vec<String> = Vec::new();
 
-    // Path 2: link an existing memory.
-    if !edge {
+    // Path 2: link an existing memory. A passed link or inline memory is
+    // recorded even when an extraction already exists (Path 1): the agent
+    // passed it to be kept, and Lock 2 met twice is harmless.
+    {
         if let Some(link_id) = &link_memory_id {
             crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
             crate::domain::validate_id_for_namespace(link_id, &namespace)
@@ -13799,7 +13801,7 @@ pub async fn handle_task_complete(
     }
 
     // Path 3: inline memory extraction.
-    if !edge {
+    {
         if let Some(mem) = &memory {
             if !mem.is_object() {
                 return Err(
@@ -40484,6 +40486,149 @@ mod tests {
             "the semantic match records the completing task: {}",
             semantic_kept.metadata
         );
+    }
+
+    /// An extraction written earlier (an owner ruling saved with
+    /// extracted_from) must not swallow the lesson passed at completion: the
+    /// passed memory is written too and the reply names it (#i4z1).
+    #[tokio::test]
+    async fn a_passed_lesson_is_saved_even_when_an_extraction_exists() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let earlier = put_decision(
+            &store,
+            "rule",
+            "an owner ruling recorded during the work",
+            json!({ "extracted_from": [id.as_str()] }),
+        )
+        .await;
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_a",
+                "memory": { "content": "the lesson written at completion" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"));
+        let rows = store.list("MyProj", None, None).await.unwrap();
+        let lesson = rows
+            .iter()
+            .find(|r| r.payload.content == "the lesson written at completion")
+            .expect("the passed lesson was written");
+        assert_eq!(
+            lesson.payload.metadata["extracted_from"],
+            json!([id.as_str()])
+        );
+        let extracted: Vec<&str> = parsed["extracted_memory_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(extracted.contains(&lesson.id.as_str()), "{parsed}");
+        assert!(extracted.contains(&earlier.as_str()), "{parsed}");
+    }
+
+    /// The same for link_memory_id: a passed link is recorded even when an
+    /// extraction already exists.
+    #[tokio::test]
+    async fn a_passed_link_is_recorded_even_when_an_extraction_exists() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        put_decision(
+            &store,
+            "rule",
+            "an owner ruling recorded during the work",
+            json!({ "extracted_from": [id.as_str()] }),
+        )
+        .await;
+        let linked = put_decision(&store, "fact", "a lesson saved on its own", json!({})).await;
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_a",
+                "link_memory_id": linked
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let (_, kept) = store.get("MyProj", &linked).await.unwrap().unwrap();
+        assert!(
+            kept.metadata["extracted_from"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id.as_str()))),
+            "the linked memory records the task: {}",
+            kept.metadata
+        );
+        assert!(
+            parsed["extracted_memory_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(linked.as_str())),
+            "{parsed}"
+        );
+    }
+
+    /// An agent that already saved the lesson with add_memory and passes the
+    /// same text at completion ends with one copy, not two.
+    #[tokio::test]
+    async fn a_lesson_already_saved_is_not_saved_twice() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let text = "the lesson, saved once with add_memory";
+        put_decision(
+            &store,
+            "fact",
+            text,
+            json!({ "extracted_from": [id.as_str()] }),
+        )
+        .await;
+
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_a",
+                "memory": { "content": text }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+
+        let copies = store
+            .list("MyProj", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.payload.content == text)
+            .count();
+        assert_eq!(copies, 1);
     }
 
     #[tokio::test]
