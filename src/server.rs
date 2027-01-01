@@ -16190,10 +16190,19 @@ async fn resolve_namespace_reads(
     requested: &str,
     strict: bool,
 ) -> anyhow::Result<String> {
-    // Nearly every call names a registered namespace exactly, and an exact name
-    // always wins. A refused read falls through: the listing may still answer.
-    if matches!(store.is_registered_namespace(requested).await, Ok(true)) {
-        return Ok(requested.to_string());
+    // An exact name always wins, so a registry row at the name's own id
+    // settles it in one read. A busy store would refuse the listing as well,
+    // so that error goes back to the caller without a second wait; any other
+    // failed probe proves nothing, and the listing still answers.
+    match store.is_registered_namespace(requested).await {
+        Ok(true) => return Ok(requested.to_string()),
+        Ok(false) => {}
+        Err(error) if crate::store::ladybug::is_store_busy(&error) => return Err(error),
+        Err(error) => tracing::warn!(
+            namespace = requested,
+            error = %error,
+            "namespace probe failed; listing namespaces instead"
+        ),
     }
     let existing = store.list_namespaces().await?;
     // An exact name always wins. Only when nothing matches exactly does
@@ -22615,6 +22624,11 @@ mod tests {
             0,
             "format validation must run before resolve_namespace consults the store"
         );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "format validation must run before resolve_namespace probes the store"
+        );
     }
 
     #[tokio::test]
@@ -22632,6 +22646,11 @@ mod tests {
             0,
             "memories_for_file consulted catalog"
         );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "memories_for_file probed the catalog"
+        );
 
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -22642,6 +22661,11 @@ mod tests {
             mock.list_namespaces_calls(),
             0,
             "get_snapshot consulted catalog"
+        );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "get_snapshot probed the catalog"
         );
     }
 
@@ -23387,6 +23411,11 @@ mod tests {
             mock.list_namespaces_calls(),
             0,
             "format validation must run before resolve_namespace consults the store"
+        );
+        assert_eq!(
+            mock.registered_namespace_probes(),
+            0,
+            "format validation must run before resolve_namespace probes the store"
         );
     }
 

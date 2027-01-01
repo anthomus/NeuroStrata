@@ -553,7 +553,14 @@ async fn only_the_exact_name_of_a_namespace_is_registered() {
         .store(0, std::sync::atomic::Ordering::Relaxed);
     let reads = Arc::clone(&store.read_attempts);
     let store: Arc<dyn VectorStore> = Arc::new(store);
-    for (asked, stored) in [("Probe", "Probe"), ("probe", "Probe"), ("PLAIN", "plain")] {
+    // `plain` is spelled exactly but has no registry row: the probe proves
+    // nothing, so the list still answers.
+    for (asked, stored) in [
+        ("Probe", "Probe"),
+        ("probe", "Probe"),
+        ("PLAIN", "plain"),
+        ("plain", "plain"),
+    ] {
         assert_eq!(
             crate::server::resolve_namespace(&store, asked).await,
             stored
@@ -567,25 +574,26 @@ async fn only_the_exact_name_of_a_namespace_is_registered() {
         assert_eq!(taken, expected, "{asked}");
     }
 
-    // A refused first read proves nothing: the list still finds the name.
+    // A busy store refuses the probe, and the listing would wait as long
+    // again: one resolution costs one refused read. `resolve_namespace` then
+    // keeps the name as given; the strict form reports the busy store.
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
     let held = VectorStore::as_any(store.as_ref())
         .downcast_ref::<LadybugStore>()
         .unwrap()
         .hold_turn_for_tests()
         .await;
-    let both = async {
-        tokio::join!(crate::server::resolve_namespace(&store, "probe"), async {
-            while reads.load(std::sync::atomic::Ordering::Relaxed) < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            drop(held);
-        })
-    };
-    let (resolved, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+    assert_eq!(
+        crate::server::resolve_namespace(&store, "probe").await,
+        "probe"
+    );
+    assert_eq!(reads.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    let refused = crate::server::try_resolve_namespace(&store, "Probe")
         .await
-        .expect("the list was never asked");
-    assert_eq!(resolved, "Probe");
+        .expect_err("a busy probe is an error");
+    assert!(is_store_busy(&refused), "{refused:#}");
+    assert_eq!(reads.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+    drop(held);
 }
 
 #[tokio::test]
