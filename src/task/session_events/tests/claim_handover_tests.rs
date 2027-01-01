@@ -775,13 +775,24 @@ async fn a_repeated_start_writes_the_session_file_the_first_one_did_not() {
 /// principal that may not sign for the claim gets no session file from it.
 #[tokio::test]
 async fn a_repeated_start_by_another_principal_writes_no_session_file() {
+    super::super::super::tests::ensure_test_credential_tokens();
     let f = fixture().await;
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
     interrupted_start(&f, "admin", NOW + 2).await;
+    assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
     let mut start = event("start", "ses-c", &f.root());
     start["replaces"] = json!("ses-a");
     send(&f, "mallory", start, NOW + 4).await;
+    let file = f
+        .repo
+        .path()
+        .join(".NeuroStrata")
+        .join("active_session.json");
+    assert!(
+        !file.exists() || session_entry(f.repo.path(), "ses-c").is_none(),
+        "no entry for ses-c, signed or not"
+    );
     assert!(!super::super::session_evidenced_in_root(
         f.repo.path(),
         NS,
