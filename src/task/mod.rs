@@ -50332,6 +50332,9 @@ mod tests {
         /// Refuse the list form of the raw-distance lookup as a store that
         /// serves only the page form does (the trait default).
         refuse_list_raw_distance: bool,
+        /// Refuse the page form as a store that overrides only the list form
+        /// does (the trait default).
+        refuse_page_raw_distance: bool,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50405,6 +50408,7 @@ mod tests {
                 inner,
                 fail_raw_distance: None,
                 refuse_list_raw_distance: false,
+                refuse_page_raw_distance: false,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50470,6 +50474,9 @@ mod tests {
         ) -> anyhow::Result<crate::traits::RawDistancePage> {
             if let Some(message) = &self.fail_raw_distance {
                 anyhow::bail!("{message}");
+            }
+            if self.refuse_page_raw_distance {
+                anyhow::bail!(crate::traits::TASK_LOOKUP_UNSUPPORTED);
             }
             self.inner
                 .nearest_page_by_raw_distance(namespace, vector, query)

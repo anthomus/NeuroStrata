@@ -298,6 +298,46 @@ async fn a_store_serving_only_the_page_form_lists_similar_tasks() {
     assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
 }
 
+/// A store that overrides only the list form refuses the page form (the
+/// trait default); the lookup falls back to the list form and lists the match.
+#[tokio::test]
+async fn a_store_serving_only_the_list_form_lists_similar_tasks() {
+    let inner = store_with_namespace("MyProj").await;
+    let (first, _) = create_titled(&inner, "alpha work").await;
+    let list_only: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_page_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let (_, reply) = create_titled(&list_only, "alpha work again").await;
+    assert!(reply.get("similar_tasks_error").is_none(), "{reply}");
+    assert_eq!(listed(&reply), vec![(first.as_str(), "open")], "{reply}");
+}
+
+/// A store that refuses both forms gets the fixed unsupported message.
+#[tokio::test]
+async fn a_store_refusing_both_forms_gives_the_fixed_message() {
+    let inner = store_with_namespace("MyProj").await;
+    create_titled(&inner, "alpha work").await;
+    let neither: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        refuse_page_raw_distance: true,
+        refuse_list_raw_distance: true,
+        ..FaultStore::new(inner.clone())
+    });
+    let found = similar_tasks::find(
+        neither.as_ref(),
+        built_in().as_ref(),
+        "MyProj",
+        "myproj-new",
+        &unit([1.0, 0.0, 0.0, 0.0]),
+        "agent",
+    )
+    .await;
+    assert_eq!(
+        found,
+        similar_tasks::SimilarTasks::Failed(similar_tasks::LOOKUP_UNSUPPORTED)
+    );
+}
+
 #[tokio::test]
 async fn a_failed_lookup_creates_the_task_with_the_fixed_message() {
     let inner = store_with_namespace("MyProj").await;

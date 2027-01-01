@@ -427,3 +427,30 @@ async fn task_list_with_history_gives_each_note_its_index() {
         .unwrap_or_else(|| panic!("no row: {listed}"));
     assert_eq!(indices(row), vec![0, 1, 2], "{row}");
 }
+
+#[tokio::test]
+async fn task_list_with_history_indexes_note_objects_and_passes_a_legacy_string_through() {
+    let (store, id) = task_with_notes(&numbered(1)).await;
+    edit_task(&store, &id, |t| {
+        t["history"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!("legacy"));
+    })
+    .await;
+    let listed: Value = serde_json::from_str(
+        &handle_task_list(
+            json!({ "namespace": "MyProj", "include_history": true }),
+            store.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    let row = listed["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == json!(id)))
+        .unwrap_or_else(|| panic!("no row: {listed}"));
+    let history = row["history"].as_array().expect("history");
+    assert_eq!(history[0], json!("legacy"), "{row}");
+    assert_eq!(history[1]["index"], json!(1), "{row}");
+}

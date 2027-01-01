@@ -88,11 +88,22 @@ pub(crate) async fn find(
         limit: SIMILAR_TASK_POOL + 1,
         scope: DedupCandidateScope::Task,
     };
-    let rows = match store
-        .nearest_page_by_raw_distance(namespace, vector.to_vec(), query)
+    // A store that overrides only the list form refuses Task scope in the
+    // page form's default: ask the list form then.
+    let looked_up = match store
+        .nearest_page_by_raw_distance(namespace, vector.to_vec(), query.clone())
         .await
     {
-        Ok(page) => page.rows,
+        Ok(page) => Ok(page.rows),
+        Err(error) if error.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED => {
+            store
+                .nearest_by_raw_distance(namespace, vector.to_vec(), query)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let rows = match looked_up {
+        Ok(rows) => rows,
         Err(error) => {
             if error.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED {
                 return SimilarTasks::Failed(LOOKUP_UNSUPPORTED);
