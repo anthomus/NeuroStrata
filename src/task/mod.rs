@@ -8079,8 +8079,9 @@ async fn build_task_graph_context_with_rules(
 
     // One renderer for both measuring and output. Cut the Goal line, then shed
     // in R2.4 order until the block meets its target or only Golden Rules and
-    // the at most five other memory rows are left. The line that says what was
-    // left out is added last and not measured, so it never costs more content.
+    // the at most five other memory rows are left. The lines that say what was
+    // left out or could not be loaded are added after, not measured, so they
+    // never cost more content.
     let goal: String = payload.content.chars().take(240).collect();
     let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
     let subagent_prompt = loop {

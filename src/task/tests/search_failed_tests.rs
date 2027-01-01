@@ -109,7 +109,7 @@ async fn a_failed_memory_search_is_named_in_the_task_block() {
     assert!(
         failed_context["search_error"]
             .as_str()
-            .is_some_and(|e| e.contains("injected search failure")),
+            .is_some_and(|e| e == "injected search failure"),
         "{failed_context}"
     );
     assert!(!failed.contains(SEARCH_PARTLY_FAILED), "{failed}");
@@ -180,13 +180,62 @@ async fn a_failed_wider_round_says_what_it_could_not_load() {
     assert!(
         context["search_error"]
             .as_str()
-            .is_some_and(|e| e.contains("injected search failure")),
+            .is_some_and(|e| e == "injected search failure"),
         "{context}"
     );
     // A search that never failed reports no error and no partial line.
     let (clean, whole) = build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
     assert_eq!(clean.get("search_error"), Some(&Value::Null), "{clean}");
     assert!(!whole.contains(SEARCH_PARTLY_FAILED), "{whole}");
+}
+
+/// The partly-failed line is added after the block's size budget: on a block
+/// just under its target, a failed wider round still keeps the structural
+/// hit a clean search shows, and adds the line.
+#[tokio::test]
+async fn the_partly_failed_line_never_pushes_out_a_found_memory() {
+    let mut fit = None;
+    let (mut low, mut high) = (0usize, SUBAGENT_PROMPT_TARGET_CHARS);
+    while low < high {
+        let pad = (low + high + 1) / 2;
+        let store = temp_store().await;
+        store.init("MyProj").await.unwrap();
+        for n in 0..11 {
+            let text = if n == 0 {
+                format!("always use podman {}", "x".repeat(pad))
+            } else {
+                "always use podman".to_string()
+            };
+            seed_with(
+                &store,
+                &format!("pin-{n:02}"),
+                "rule",
+                &text,
+                json!({ "pinned": true }),
+            )
+            .await;
+        }
+        seed(&store, "doc-near", "doc_section", "always use podman").await;
+        let id = create_task(&store, "MyProj", "always use podman", 2).await;
+        let (vector, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let (_, clean) = build_task_graph_context(&store, "MyProj", &id, &vector, &payload).await;
+        if clean.chars().count() <= SUBAGENT_PROMPT_TARGET_CHARS && clean.contains("`doc-near`") {
+            low = pad;
+            fit = Some((store, id, vector, payload));
+        } else {
+            high = pad - 1;
+        }
+    }
+    let (store, id, vector, payload) = fit.expect("a padding that keeps the hit");
+    let wider_fails = failing_from(&store, 13);
+    let (_, partly) =
+        build_task_graph_context(&wider_fails, "MyProj", &id, &vector, &payload).await;
+    assert_eq!(refused(&wider_fails), 1, "the wider round ran and failed");
+    assert!(partly.contains("`doc-near`"), "the hit stays: {partly}");
+    assert!(
+        partly.lines().any(|line| line == SEARCH_PARTLY_FAILED),
+        "{partly}"
+    );
 }
 
 /// Create and claim each answer with the block and store it, and a rename
@@ -222,7 +271,7 @@ async fn create_claim_and_listing_name_a_failed_search() {
     let says_error = |reply: &str| {
         serde_json::from_str::<Value>(reply).unwrap()["auto_retrieved_context"]["search_error"]
             .as_str()
-            .is_some_and(|e| e.contains("injected search failure"))
+            .is_some_and(|e| e == "injected search failure")
     };
     assert!(says_error(&created), "{created}");
     for block in [
