@@ -7589,7 +7589,7 @@ async fn handle_add_memory_result(
                     };
                 };
                 crate::task::refresh_session_file_after_memory_mutation(
-                    &store, namespace, &arguments,
+                    &store, namespace, &arguments, None,
                 )
                 .await;
                 // Emit site 1 only for a newly inserted memory. Class M
@@ -14177,7 +14177,13 @@ async fn handle_supersede_memory_result(
     // replaced, so the rest of the reply needs neither lock.
     drop(task_locks);
 
-    crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
+    crate::task::refresh_session_file_after_memory_mutation(
+        &store,
+        namespace,
+        &arguments,
+        Some(id),
+    )
+    .await;
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
     // retired while it was still active. Class M (Wave 3): `emit_checked` --

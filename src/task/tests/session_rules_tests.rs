@@ -233,7 +233,7 @@ fn a_write_saves_the_current_rules() {
 
         put_old_fields(root);
         let args = json!({ "project_root": root.to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         assert_rules_saved(root, Some(&id), "memory change");
 
         let before = put_old_fields(root);
@@ -310,7 +310,7 @@ fn a_memory_change_saves_the_rules_everyone_may_read() {
         let secret = json!({ "pinned": true, "visible_to": ["someone-else"] });
         put_rule(&store, NS, "p-2", "secret rule", secret).await;
         let args = json!({ "project_root": root.path().to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         let file = stored_session(root.path());
         assert_eq!(file["namespace"], json!(NS), "{file}");
         let mut lines: Vec<&str> = file["golden_rules"]
@@ -421,7 +421,7 @@ fn a_failed_refresh_still_saves_the_rules() {
         std::fs::remove_file(&bundle).unwrap();
         put_bundle(root, "claude", CURRENT_BUNDLE);
         let args = json!({ "project_root": root.to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         assert_rules_saved(root, None, "after a later refresh");
     });
 }
@@ -681,7 +681,7 @@ fn a_plugin_that_may_still_run_finds_the_current_rules() {
 
             put_old_fields(&linked);
             let args = json!({ "project_root": linked.to_string_lossy() });
-            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+            refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
             assert_rules_saved(&linked, None, harness);
         }
         // A completion decides it the same way, and leaves the lines as they are.
@@ -929,7 +929,7 @@ fn an_unreadable_session_file_is_left_byte_identical() {
             .unwrap()
             .push(path.clone());
         let args = json!({ "project_root": root.path().to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         super::super::FAILING_SESSION_READS
             .lock()
             .unwrap()
@@ -1002,7 +1002,7 @@ fn a_failed_read_still_drops_a_rule_that_became_restricted() {
             let bounded = json!({ "pinned": true, "not_definition": "a draft: v1] x" });
             put_rule(&store, NS, "p-1", "pinned rule", bounded).await;
             let args = json!({ "project_root": root.to_string_lossy() });
-            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+            refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
             let before = stored_session(root)["golden_rules"].clone();
             assert_eq!(before.as_array().unwrap().len(), 3, "{before}");
             let line = "[rule] p-1: NOT DEFINITION: a draft: v1] x ALWAYS: pinned rule";
@@ -1026,7 +1026,7 @@ fn a_failed_read_still_drops_a_rule_that_became_restricted() {
                 faulty.fail_list_namespace = Some(failing.to_string());
             }
             let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-            refresh_session_file_after_memory_mutation(&faulty, NS, &args).await;
+            refresh_session_file_after_memory_mutation(&faulty, NS, &args, None).await;
             let mut left = before.as_array().unwrap().clone();
             left.retain(|line| !line.as_str().unwrap().contains(restricted));
             let file = stored_session(root);
@@ -1045,7 +1045,7 @@ fn a_failed_read_drops_a_restricted_id_with_a_colon_and_its_notice() {
         let id = "MyProj::foo: bar";
         put_rule(&store, NS, id, "pinned rule", json!({ "pinned": true })).await;
         let args = json!({ "project_root": root.to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         let line = format!("[rule] {id}: ALWAYS: pinned rule");
         let notice = format!("(+1 more Golden Rules: ids {id}; call neurostrata_get_snapshot)");
         let mut file = stored_session(root);
@@ -1060,7 +1060,7 @@ fn a_failed_read_drops_a_restricted_id_with_a_colon_and_its_notice() {
         let mut faulty = FaultStore::new(store.clone());
         faulty.fail_list_namespace = Some("global".to_string());
         let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-        refresh_session_file_after_memory_mutation(&faulty, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&faulty, NS, &args, None).await;
         let file = stored_session(root);
         assert_eq!(file["golden_rules"], json!(CURRENT_LINES), "{file}");
     });
@@ -1082,7 +1082,7 @@ fn a_global_change_refreshes_the_callers_project() {
         std::fs::write(&their_path, theirs.to_string()).unwrap();
         // The proxy stamps the folder the session runs in.
         let args = json!({ "cwd": root.path().to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, "global", &args).await;
+        refresh_session_file_after_memory_mutation(&store, "global", &args, None).await;
         assert_rules_saved(root.path(), None, "global change");
         assert_eq!(stored_session(other.path()), theirs);
     });
@@ -1103,7 +1103,7 @@ fn a_change_from_a_subfolder_writes_the_file_at_the_top() {
                     let step = format!("{ns} from {}", top.join(sub).display());
                     put_old_fields(top);
                     let args = json!({ "cwd": top.join(sub).to_string_lossy() });
-                    refresh_session_file_after_memory_mutation(&store, ns, &args).await;
+                    refresh_session_file_after_memory_mutation(&store, ns, &args, None).await;
                     assert!(!top.join("src/.NeuroStrata").exists(), "{step}");
                     assert!(!top.join("gone").exists(), "{step}");
                     assert_rules_saved(top, None, &step);
@@ -1113,7 +1113,7 @@ fn a_change_from_a_subfolder_writes_the_file_at_the_top() {
         // No project above it: nothing is written there either.
         let gone = root.path().join("no-project");
         let args = json!({ "cwd": gone.to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, "global", &args).await;
+        refresh_session_file_after_memory_mutation(&store, "global", &args, None).await;
         assert!(!gone.exists());
     });
 }
@@ -1142,7 +1142,7 @@ fn an_odd_memory_type_keeps_its_rule_readable() {
             store.upsert(NS, id, vec![0.5; 4], payload).await.unwrap();
         }
         let args = json!({ "project_root": root.path().to_string_lossy() });
-        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         let file = stored_session(root.path());
         let lines = file["golden_rules"].as_array().unwrap();
         // The reader's pattern in plugins/core/index.ts.
@@ -1164,5 +1164,60 @@ fn an_odd_memory_type_keeps_its_rule_readable() {
             lines.contains(&json!("[release  v2] p-2: text p-2")),
             "{file}"
         );
+    });
+}
+
+/// A write that archived or replaced a rule names it, so its line goes even
+/// when the other read fails and its row is not among the rows read; the
+/// other lines stay whole. Without the name the line stays.
+#[test]
+fn a_failed_read_drops_a_retired_rule_and_keeps_the_rest() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "retired rule", json!({ "pinned": true })).await;
+        put_rule(&store, NS, "p-2", "kept rule", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
+        let before = stored_session(root)["golden_rules"].clone();
+        let has = |lines: &Value, id: &str| {
+            lines
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l.as_str().unwrap().contains(&format!(" {id}: ")))
+        };
+        assert!(has(&before, "p-1") && has(&before, "p-2"), "{before}");
+
+        store.delete(NS, "p-1").await.unwrap();
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        refresh_session_file_after_memory_mutation(&faulty, NS, &args, None).await;
+        let unnamed = stored_session(root)["golden_rules"].clone();
+        assert!(has(&unnamed, "p-1"), "{unnamed}");
+
+        refresh_session_file_after_memory_mutation(&faulty, NS, &args, Some("p-1")).await;
+        let mut left = before.as_array().unwrap().clone();
+        left.retain(|l| !l.as_str().unwrap().contains(" p-1: "));
+        let file = stored_session(root);
+        assert_eq!(file["golden_rules"], json!(left), "{file}");
+    });
+}
+
+/// With every read working, naming a retired rule changes nothing.
+#[test]
+fn a_full_read_is_unchanged_by_a_retired_rule() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "retired rule", json!({ "pinned": true })).await;
+        put_rule(&store, NS, "p-2", "kept rule", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        store.delete(NS, "p-1").await.unwrap();
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
+        let unnamed = stored_session(root)["golden_rules"].clone();
+        refresh_session_file_after_memory_mutation(&store, NS, &args, Some("p-1")).await;
+        let named = stored_session(root)["golden_rules"].clone();
+        assert_eq!(named, unnamed);
+        assert!(named.to_string().contains(" p-2: "), "{named}");
     });
 }

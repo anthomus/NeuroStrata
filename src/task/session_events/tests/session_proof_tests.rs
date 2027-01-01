@@ -1682,8 +1682,10 @@ async fn a_global_rule_change_never_signs_a_planted_entry_in_the_callers_project
         file["golden_rules"] = json!([]);
     });
     let args = json!({ "project_root": f.root() });
-    super::super::super::refresh_session_file_after_memory_mutation(&f.store, "global", &args)
-        .await;
+    super::super::super::refresh_session_file_after_memory_mutation(
+        &f.store, "global", &args, None,
+    )
+    .await;
     let file = session_file(f.repo.path());
     assert_eq!(
         file["golden_rules"].as_array().map(Vec::len),

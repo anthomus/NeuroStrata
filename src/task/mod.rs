@@ -3220,7 +3220,15 @@ const SAVED_RULES_NOTICE_MAX_IDS: usize = 20;
 /// this order: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
 /// counting the rules left out and naming the first of them. The file is
 /// shared, so a restricted rule is never among them.
-async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
+///
+/// `retired` is a memory the write that asked for this refresh archived or
+/// replaced: it is no rule any more, so its line goes even when a read fails
+/// and its row is not among the rows read.
+async fn saved_rule_lines(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    retired: Option<&str>,
+) -> RuleLines {
     let (global_rows, proj_rows, failure) =
         read_golden_rule_rows_noting_failure(store, namespace, None).await;
     // The failed read is already logged.
@@ -3233,6 +3241,7 @@ async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> Rule
         for rule in &public {
             not_public.remove(&rule.id);
         }
+        not_public.extend(retired.map(str::to_owned));
         return RuleLines::Without(not_public);
     }
     let rules = golden_rules_deduped(public);
@@ -5612,7 +5621,16 @@ pub(crate) async fn refresh_active_session_file(
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
-    refresh_session_file_with_proof(store, project_root, namespace, claimed, candidate, None).await;
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
+        claimed,
+        candidate,
+        None,
+        None,
+    )
+    .await;
 }
 
 /// The longest a session-file write waits for an old plugin's refresh. One
@@ -5694,6 +5712,7 @@ async fn write_session_proof(
                 None,
                 None,
                 Some((task_id, &write)),
+                None,
             )
             .await;
             if session_proof_present(root, namespace, session) {
@@ -5791,6 +5810,7 @@ async fn refresh_session_file_with_proof(
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
+    retired: Option<&str>,
 ) {
     // Read the registry root before taking the file lock: a slow store should
     // not extend the lock's hold, and the root is needed for the cross-checkout
@@ -5897,7 +5917,7 @@ async fn refresh_session_file_with_proof(
     };
     // Read under the lock, so a refresh that started earlier never writes
     // older rules over newer ones.
-    let rule_lines = saved_rule_lines(store, namespace).await;
+    let rule_lines = saved_rule_lines(store, namespace, retired).await;
     if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
@@ -6138,19 +6158,22 @@ async fn refresh_handoff_after_note(
 /// the same denied/authorized guards before writing. A change in `global` also
 /// refreshes the project the call came from, named by its root marker; other
 /// projects' files follow with their own next write.
+/// `retired` names a memory the write archived or replaced (see
+/// [`saved_rule_lines`]).
 pub(crate) async fn refresh_session_file_after_memory_mutation(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     arguments: &Value,
+    retired: Option<&str>,
 ) {
-    refresh_session_files_of(store, namespace, arguments).await;
+    refresh_session_files_of(store, namespace, arguments, retired).await;
     if namespace == "global" {
         let root = explicit_root_arg(arguments).map(std::path::Path::new);
         let marker = root.and_then(|root| crate::root_marker::find_root_marker(root).ok()?);
         if let Some(project) = marker.map(|found| found.config.namespace)
             && project != "global"
         {
-            refresh_session_files_of(store, &project, arguments).await;
+            refresh_session_files_of(store, &project, arguments, retired).await;
         }
     }
 }
@@ -6160,6 +6183,7 @@ async fn refresh_session_files_of(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     arguments: &Value,
+    retired: Option<&str>,
 ) {
     // The call may come from a subfolder, or from a folder that is gone: the
     // file is the one at the project's top, and no folder is made for it.
@@ -6228,7 +6252,7 @@ async fn refresh_session_files_of(
     }
 
     for root in targets {
-        refresh_active_session_file(store, &root, namespace, None, None).await;
+        refresh_session_file_with_proof(store, &root, namespace, None, None, None, retired).await;
     }
 }
 
@@ -33221,6 +33245,7 @@ mod tests {
             &store,
             "MyProj",
             &json!({ "project_root": root.path().to_string_lossy() }),
+            None,
         )
         .await;
         let file = stored_session(root.path());
@@ -33240,6 +33265,7 @@ mod tests {
             &store,
             "MyProj",
             &json!({ "project_root": foreign.path().to_string_lossy() }),
+            None,
         )
         .await;
         assert!(
