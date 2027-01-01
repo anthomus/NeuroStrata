@@ -10809,7 +10809,7 @@ pub async fn task_claim_with_delivery(
         Some(Value::Bool(b)) => *b,
         // The value itself is not echoed: it is unscanned caller input.
         Some(_) => {
-            return "ERROR: neurostrata_task_claim.include_context must be a boolean".to_string()
+            return "ERROR: neurostrata_task_claim.include_context must be a boolean".to_string();
         }
     };
     let namespace = match required_str(&args, "namespace") {
