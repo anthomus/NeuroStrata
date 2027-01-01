@@ -1893,6 +1893,30 @@ fn handover_candidate(task: &Task, old: &str, principal: &str, now: i64) -> Opti
     handover_allowed(state, since_end, HANDOVER_GRACE_SECS).then_some(c)
 }
 
+/// Whether an earlier send of this start already moved `task` from `old` to
+/// `new`: `new` holds it and its last ended claim was `old`'s, handed over. A
+/// start sent again after a timeout finds the claim moved but may not have
+/// written the session file; it writes it now.
+fn already_handed_over(task: &Task, old: &str, new: &str) -> bool {
+    held_claim(task, new).is_some_and(|c| {
+        c.history.last().is_some_and(|past| {
+            past.holder.session_id == old && past.ended.reason == claim::EndReason::HandedOver
+        })
+    })
+}
+
+/// Whether `principal` may have a folder signed for the session that holds
+/// the claim on `task`: the principal the claim runs under, an admin or
+/// owner, or, for a claim with no principal recorded for its cycle, an
+/// anonymous reporter.
+fn may_sign_for(task: &Task, principal: &str) -> bool {
+    super::is_admin_or_owner(principal)
+        || match super::claim_principal(&task.payload) {
+            Some(p) => p == principal,
+            None => principal == "anonymous",
+        }
+}
+
 /// F0404 (#746): a live claim `old` holds only wedges a start when the claim
 /// is in the starting folder (or records no folder, which counts everywhere).
 /// A live claim in another folder is that folder's work, not this start's.
@@ -1962,7 +1986,11 @@ async fn hand_over_session(
             ));
         }
     }
-    rows.retain(|row| handover_candidate(&row_task(row), old, principal, now).is_some());
+    rows.retain(|row| {
+        let task = row_task(row);
+        already_handed_over(&task, old, new)
+            || handover_candidate(&task, old, principal, now).is_some()
+    });
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
     });
@@ -1981,6 +2009,31 @@ async fn hand_over_session(
         if gate::is_retired(&task.payload.metadata, now) {
             did.failed
                 .push(format!("{}: replaced while the report ran; retry", row.id));
+            continue;
+        }
+        // A repeated start: the claim moved on an earlier send. Only the
+        // session file is left to write, under the same signing rule.
+        if already_handed_over(&task, old, new) {
+            if !may_sign_for(&task, principal) {
+                continue;
+            }
+            match claim::scope_of(Some(&task_value(&task)))
+                .1
+                .filter(|w| !w.is_empty() && !crate::paths::same_location(w, &root_str))
+            {
+                Some(w) => {
+                    moved_elsewhere.push(task.id.clone());
+                    if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
+                        elsewhere.push(w);
+                    }
+                }
+                None => moved.push(SearchResult {
+                    id: task.id,
+                    score: 0.0,
+                    payload: task.payload,
+                    evidence: None,
+                }),
+            }
             continue;
         }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
@@ -2030,11 +2083,7 @@ async fn hand_over_session(
         // call is `anonymous`. A named principal needs a recorded match.
         let prior = super::claim_principal(&task.payload).map(str::to_string);
         let recorded = prior.is_some();
-        let may_sign = super::is_admin_or_owner(principal)
-            || match prior.as_deref() {
-                Some(p) => p == principal,
-                None => principal == "anonymous",
-            };
+        let may_sign = may_sign_for(&task, principal);
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);

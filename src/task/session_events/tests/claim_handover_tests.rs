@@ -717,3 +717,73 @@ async fn task_get_include_history_redacts_legacy_handover_note_while_preserving_
         "stored note must remain untouched"
     );
 }
+
+/// A start whose first send moved the claims but stopped before it wrote the
+/// session file (the plugin timed out and sends it again).
+async fn interrupted_start(f: &Fixture, principal: &str, now: i64) {
+    let mut did = Outcome::default();
+    hand_over_session(
+        &f.store,
+        NS,
+        f.repo.path(),
+        "ses-a",
+        "ses-c",
+        "clear",
+        principal,
+        now,
+        &mut did,
+    )
+    .await;
+}
+
+/// The start sent again writes the session file the first send did not, so
+/// the new session's own end is accepted later. The task is not moved or
+/// written again.
+#[tokio::test]
+async fn a_repeated_start_writes_the_session_file_the_first_one_did_not() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+    interrupted_start(&f, "admin", NOW + 2).await;
+    assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+    assert!(!super::super::session_evidenced_in_root(
+        f.repo.path(),
+        NS,
+        "ses-c"
+    ));
+    let moved = task_of(&f.store, "t-1").await;
+
+    let mut start = event("start", "ses-c", &f.root());
+    start["replaces"] = json!("ses-a");
+    let reply = send(&f, "admin", start, NOW + 4).await;
+    assert_eq!(reply["did"], json!([]), "{reply}");
+    assert_eq!(task_of(&f.store, "t-1").await, moved, "not written again");
+    assert!(super::super::session_evidenced_in_root(
+        f.repo.path(),
+        NS,
+        "ses-c"
+    ));
+
+    let end = SessionEvent::from_json(&event("end", "ses-c", &f.root()));
+    let reply = handle_session_event_at(end, f.store.clone(), "anonymous", NOW + 9).await;
+    assert_eq!(reply["skipped"], json!(null), "{reply}");
+    assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+}
+
+/// The signing rule of a first handover holds for the repeated start: a
+/// principal that may not sign for the claim gets no session file from it.
+#[tokio::test]
+async fn a_repeated_start_by_another_principal_writes_no_session_file() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+    interrupted_start(&f, "admin", NOW + 2).await;
+    let mut start = event("start", "ses-c", &f.root());
+    start["replaces"] = json!("ses-a");
+    send(&f, "mallory", start, NOW + 4).await;
+    assert!(!super::super::session_evidenced_in_root(
+        f.repo.path(),
+        NS,
+        "ses-c"
+    ));
+}
