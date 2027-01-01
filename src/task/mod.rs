@@ -8454,6 +8454,44 @@ pub(crate) fn take_task_claim_after_decisions_hook() -> Option<TaskHook> {
     take_task_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOKS)
 }
 
+/// The ledger keys a context row records when a reply sends it.
+fn context_row_keys(row: &Value, full_rows: bool) -> Vec<String> {
+    use crate::context::delivered::delivery_key;
+    let field = |key: &str| row[key].as_str().unwrap_or_default().to_string();
+    let id = field("id");
+    // Mode-independent identity: a short delivery holds the same memory in
+    // full mode, and a metadata change misses.
+    let mut keys = vec![delivery_key(&id, &metadata_fingerprint(row))];
+    // The text alone is what a file touch keys a memory on, so a rule sent
+    // whole here is not sent again there. An empty snippet is no text: its
+    // key would be the same constant for every snippet-less row of one id.
+    let snippet = field("snippet");
+    if !snippet.is_empty() {
+        keys.push(delivery_key(&id, &snippet));
+    }
+    // A full row supersets the short form, so both are recorded; only the
+    // short form is recorded for a short delivery.
+    keys.push(delivery_key(&id, &short_row_text(row)));
+    if full_rows {
+        keys.push(delivery_key(&id, &full_row_text(row)));
+    }
+    keys
+}
+
+/// The keys of every memory row in `context`, as a reply that sent them all
+/// records them: a short claim reply records them again, so a replayed
+/// request id (whose earlier record is given back first) keeps them.
+fn all_context_row_keys(context: &Value) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    CONTEXT_MEMORY_LISTS
+        .iter()
+        .filter_map(|list| context[*list].as_array())
+        .flatten()
+        .filter(|row| seen.insert(row["id"].as_str().unwrap_or_default()))
+        .flat_map(|row| context_row_keys(row, false))
+        .collect()
+}
+
 fn leave_out_delivered(
     context: &mut Value,
     full_rows: bool,
@@ -8492,24 +8530,7 @@ fn leave_out_delivered(
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             for row in rows.iter() {
-                let id = field(row, "id");
-                // Mode-independent identity: a short delivery holds the same
-                // memory in full mode, and a metadata change misses.
-                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
-                // The text alone is what a file touch keys a memory on, so a
-                // rule sent whole here is not sent again there. An empty
-                // snippet is no text: its key would be the same constant for
-                // every snippet-less row of one id.
-                let snippet = field(row, "snippet");
-                if !snippet.is_empty() {
-                    keys.push(delivery_key(&id, &snippet));
-                }
-                // A full row supersets the short form, so both are recorded;
-                // only the short form is recorded for a short delivery.
-                keys.push(delivery_key(&id, &short_row_text(row)));
-                if full_rows {
-                    keys.push(delivery_key(&id, &full_row_text(row)));
-                }
+                keys.extend(context_row_keys(row, full_rows));
             }
         }
     }
@@ -11429,8 +11450,11 @@ pub async fn task_claim_with_delivery(
             .is_some_and(|rc| delivered.is_delivered(&rc.scope, &context_key));
     if !stale_epoch {
         if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
-            // Recorded on the short reply too, so a replayed request id keeps
-            // the receipt it is judged against.
+            // Recorded on the short reply too, with the rows it holds, so a
+            // replayed request id keeps the receipt it is judged against.
+            if context_held {
+                keys.extend(all_context_row_keys(&full_context_snapshot));
+            }
             if !context_degraded {
                 keys.push(context_key.clone());
             }
