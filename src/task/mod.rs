@@ -12348,8 +12348,9 @@ pub async fn handle_task_update(
     if priority.is_some() {
         changed.insert("priority".to_string(), summary["priority"].clone());
     }
+    let holder = task.claim_fields();
     if assignee.is_some() {
-        changed.insert("assignee".to_string(), summary["assignee"].clone());
+        changed.insert("assignee".to_string(), json!(holder.assignee));
     }
     if !add_labels.is_empty() || !remove_labels.is_empty() {
         changed.insert("labels".to_string(), summary["labels"].clone());
@@ -12365,7 +12366,6 @@ pub async fn handle_task_update(
     }
     // A note from a session that does not hold the task is allowed; the
     // caller learns here that someone else is working on it.
-    let holder = task.claim_fields();
     if let Some(holder_session) = holder.session_id {
         if arg_str(&args, "session_id") != Some(holder_session) {
             reply.insert(
@@ -23501,7 +23501,7 @@ mod tests {
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
-        assert_eq!(parsed.get("ruling_nudge"), Some(&Value::Null));
+        assert!(parsed.get("ruling_nudge").is_none(), "{reply}");
     }
 
     /// The retired count-based nudge and its count are not sent: no plugin or
@@ -23646,7 +23646,8 @@ mod tests {
         )
         .await;
         // status equal to current falls back to annotation, which is legal.
-        assert!(reply.contains("\"transition\": null"), "{}", reply);
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert!(parsed.get("transition").is_none(), "{}", reply);
 
         // blocked -> in_progress is not in the table.
         handle_task_update(
@@ -24039,7 +24040,8 @@ mod tests {
             store.clone(),
         )
         .await;
-        assert!(reply.contains("\"renamed\": null"), "{}", reply);
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert!(parsed.get("renamed").is_none(), "{}", reply);
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         assert!(payload.metadata["task"]["history"]
             .as_array()
@@ -32940,9 +32942,16 @@ mod tests {
         // The size a reply had when task_summary carried the whole history.
         fn size_with_history(reply: &Value, history: &Value) -> usize {
             let mut old = reply.clone();
-            let task = old["task"].as_object_mut().expect("task object");
-            task.remove("history_count");
-            task.insert("history".to_string(), history.clone());
+            match old["task"].as_object_mut() {
+                Some(task) => {
+                    task.remove("history_count");
+                    task.insert("history".to_string(), history.clone());
+                }
+                // The update reply carries no task summary any more.
+                None => {
+                    old["history"] = history.clone();
+                }
+            }
             encode(&old).len()
         }
         let store = store_with_namespace("MyProj").await;
@@ -33419,7 +33428,7 @@ mod tests {
     async fn note_on(store: &Arc<dyn VectorStore>, id: &str, session: &str, note: &str) -> String {
         let args = json!({ "namespace": "MyProj", "id": id, "session_id": session, "note": note });
         let reply = handle_task_update(args, emb(), store.clone()).await;
-        assert!(reply.contains("\"appended\""), "note failed: {reply}");
+        assert!(reply.contains("\"note_saved\""), "note failed: {reply}");
         reply
     }
 
