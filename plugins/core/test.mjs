@@ -3216,7 +3216,29 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: input
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /not a JSON array/
+      )
       assert.equal(input.goal, 'top job')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task reads tasks "[]" as tasks []', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { action: 'stop', subagent_id: 'sa-1', tasks: '[]' }
+      })
+      assert.notEqual(out.hookSpecificOutput?.permissionDecision, 'deny')
     } finally {
       server.close()
       resetModuleState()
