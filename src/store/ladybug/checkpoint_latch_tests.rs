@@ -292,7 +292,7 @@ async fn a_latched_checkpoint_behind_a_held_turn_is_a_skip() {
     let before = crate::storage::compute_storage_status(&path, &cfg);
 
     let export = root.path().join("export");
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let err = store
         .checkpoint()
         .await
@@ -335,7 +335,7 @@ async fn an_armed_probe_behind_a_held_turn_is_not_skipped() {
     assert!(store.checkpoints.is_stopped(), "the latch must be set");
     let before = crate::storage::compute_storage_status(&path, &cfg);
 
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     let err = store
         .checkpoint()
         .await

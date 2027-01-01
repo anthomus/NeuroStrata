@@ -1,6 +1,8 @@
 use anyhow::Result;
 use std::sync::Arc;
 
+use super::limits::pool_full_text;
+
 /// The request that is using the store: a label such as
 /// "mcp:neurostrata_search_memory", "http:/validate" or
 /// "subscriber:guard_event_log", and the namespace it works in, if any.
@@ -181,7 +183,7 @@ pub(crate) async fn in_background<F: std::future::Future>(job: &str, fut: F) -> 
 /// [`LadybugStore::watch_held_turn`]) and when it is released.
 pub(super) const LONG_TURN_WARN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The current owner of a store turn.
+/// One call inside the store turn.
 #[derive(Debug, Clone)]
 pub(super) struct TurnHolder {
     token: u64,
@@ -238,8 +240,11 @@ pub(super) const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::
 /// Who holds one store's turn, and when a busy wait on it was last logged.
 #[derive(Default)]
 pub(super) struct TurnSlot {
-    pub(super) holder: std::sync::Mutex<Option<TurnHolder>>,
+    /// Oldest first: one writer, or up to [`MAX_CONCURRENT_READS`] readers.
+    pub(super) holders: std::sync::Mutex<Vec<TurnHolder>>,
     pub(super) last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The calls queued for the turn right now.
+    pub(super) waiters: std::sync::Mutex<Vec<TurnWaiter>>,
     /// Test-only: each released holder's operation and measured hold time.
     /// Lets migration tests measure the actual writer-turn hold instead of
     /// inferring it from the surrounding call's wall clock.
@@ -247,17 +252,70 @@ pub(super) struct TurnSlot {
     pub(super) released_holds: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
 }
 
-pub(super) type HolderSlot = Arc<TurnSlot>;
-
-pub(super) fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
-    slot.holder
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+/// A call queued for the store turn. It gives up by itself at the end of its
+/// budget, so one still listed well after that is not being run. If the turn
+/// was granted to it meanwhile, it keeps others out without being listed as a
+/// holder.
+pub(super) struct TurnWaiter {
+    token: u64,
+    what: &'static str,
+    caller: Option<StoreCaller>,
+    pub(super) since: std::time::Instant,
+    /// When the next log line about it is due, as time waited.
+    next_warn: std::time::Duration,
 }
 
-/// Records the holder in the slot while it lives and clears it on drop, but
-/// only if the slot still names this mark's token.
+/// Lists a waiting call in the slot while it waits.
+struct WaiterMark<'a> {
+    slot: &'a HolderSlot,
+    token: u64,
+}
+
+impl<'a> WaiterMark<'a> {
+    fn new(
+        slot: &'a HolderSlot,
+        what: &'static str,
+        budget: std::time::Duration,
+        caller: Option<&StoreCaller>,
+    ) -> Self {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(TurnWaiter {
+                token,
+                what,
+                caller: caller.cloned(),
+                since: std::time::Instant::now(),
+                next_warn: budget.saturating_add(LONG_TURN_WARN),
+            });
+        Self { slot, token }
+    }
+}
+
+impl Drop for WaiterMark<'_> {
+    fn drop(&mut self) {
+        self.slot
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.token != self.token);
+    }
+}
+
+pub(super) type HolderSlot = Arc<TurnSlot>;
+
+/// The holder that has been inside longest: the one a waiting call names.
+pub(super) fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
+    slot.holders
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned()
+}
+
+/// Lists its holder in the slot while it lives and takes it out on drop.
 pub(super) struct HolderMark {
     slot: HolderSlot,
     token: u64,
@@ -272,14 +330,17 @@ impl HolderMark {
     ) -> Self {
         static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *slot.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
-            token,
-            what,
-            site,
-            caller,
-            since: std::time::Instant::now(),
-            seen: None,
-        });
+        slot.holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(TurnHolder {
+                token,
+                what,
+                site,
+                caller,
+                since: std::time::Instant::now(),
+                seen: None,
+            });
         Self {
             slot: Arc::clone(slot),
             token,
@@ -288,29 +349,25 @@ impl HolderMark {
 }
 
 impl HolderMark {
-    /// Clears the slot if it still names this mark and returns what it held.
-    /// Later calls (and the drop) do nothing: tokens start at 1, so 0 means
-    /// already released.
+    /// Takes this mark's holder out of the slot and returns it. Later calls
+    /// (and the drop) do nothing: tokens start at 1, so 0 means already
+    /// released.
     fn release(&mut self) -> Option<TurnHolder> {
         let token = std::mem::take(&mut self.token);
         if token == 0 {
             return None;
         }
-        let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|h| h.token == token) {
-            let holder = slot.take();
-            #[cfg(test)]
-            if let Some(released) = &holder {
-                self.slot
-                    .released_holds
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((released.what.to_string(), released.since.elapsed()));
-            }
-            holder
-        } else {
-            None
-        }
+        let mut holders = self.slot.holders.lock().unwrap_or_else(|e| e.into_inner());
+        let at = holders.iter().position(|h| h.token == token)?;
+        let holder = holders.remove(at);
+        drop(holders);
+        #[cfg(test)]
+        self.slot
+            .released_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((holder.what.to_string(), holder.since.elapsed()));
+        Some(holder)
     }
 }
 
@@ -331,13 +388,19 @@ impl Drop for HolderMark {
 /// The store turn plus its holder mark. The pair travels together into the
 /// blocking task, so a caller that stops waiting cannot clear the slot while
 /// its statement still runs.
-pub(super) struct StoreTurn {
+pub(super) struct StoreTurn<G> {
     mark: HolderMark,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    guard: Option<G>,
 }
 
-impl StoreTurn {
-    pub(super) fn new(mark: HolderMark, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+/// A writer's or checkpoint's turn: it excludes everyone else.
+pub(super) type WriteTurn = StoreTurn<tokio::sync::OwnedRwLockWriteGuard<()>>;
+
+/// A reader's turn: it excludes writers and shares with other readers.
+pub(super) type ReadTurn = StoreTurn<ReadGuard>;
+
+impl<G> StoreTurn<G> {
+    pub(super) fn new(mark: HolderMark, guard: G) -> Self {
         Self {
             mark,
             guard: Some(guard),
@@ -345,10 +408,10 @@ impl StoreTurn {
     }
 }
 
-impl Drop for StoreTurn {
-    /// The slot is cleared before the turn is released, so the next holder's
-    /// mark is never overwritten; the long-turn warning is written after the
-    /// release, so a slow log sink does not hold the turn.
+impl<G> Drop for StoreTurn<G> {
+    /// The mark leaves the slot before the turn is released, so the next
+    /// holder is never listed behind one that is gone; the long-turn warning
+    /// is written after the release, so a slow log sink does not hold the turn.
     fn drop(&mut self) {
         let released = self.mark.release();
         drop(self.guard.take());
@@ -377,31 +440,65 @@ pub(super) fn warn_if_still_held(
     }
 }
 
-/// Waits up to `budget` for the store turn. A caller that gives up hears who
-/// held the turn when its wait began, and who holds it now if that changed.
-pub(super) async fn wait_for_turn(
-    lock: Arc<tokio::sync::Mutex<()>>,
+/// Logs a call that still waits for the turn [`LONG_TURN_WARN`] after its
+/// budget ran out, and again each time its wait has doubled.
+pub(super) fn warn_if_waiter_stalled(slot: &HolderSlot) {
+    let mut stalled = Vec::new();
+    for waiter in slot
+        .waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+    {
+        let waited = waiter.since.elapsed();
+        if waited > waiter.next_warn {
+            waiter.next_warn = waited * 2;
+            let caller = waiter
+                .caller
+                .as_ref()
+                .map_or_else(|| "untagged".to_string(), StoreCaller::full);
+            stalled.push(format!(
+                "{} ({caller}) for {:.1}s",
+                waiter.what,
+                waited.as_secs_f64()
+            ));
+        }
+    }
+    if stalled.is_empty() {
+        return;
+    }
+    let holder = read_holder(slot).map_or_else(|| "nobody".to_string(), |h| h.describe_full());
+    for call in stalled {
+        tracing::warn!(
+            "store waiter stalled: {call}, past its limit; it is not being run and may keep the turn. Listed holder: {holder}"
+        );
+    }
+}
+
+/// Waits up to `budget` for a side of the store turn: `try_now` takes it if it
+/// is free, `wait` queues for it. A caller that gives up hears who held the
+/// turn when its wait began, and who holds it now if that changed.
+pub(super) async fn wait_for_turn<G>(
+    try_now: impl FnOnce() -> Option<G>,
+    wait: impl std::future::Future<Output = Result<G>>,
     slot: &HolderSlot,
     what: &'static str,
     budget: std::time::Duration,
     viewer: Option<&StoreCaller>,
-) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    // Fails while anyone holds the turn or waits for it, so this is no way
-    // around the queue. It spares a free turn the copy of its holder.
-    if let Ok(guard) = Arc::clone(&lock).try_lock_owned() {
+) -> Result<G> {
+    // Fails while a holder this side cannot share with is inside, and while
+    // anyone queues, so this is no way around the queue. It spares a free
+    // turn the copy of its holder.
+    if let Some(guard) = try_now() {
         return Ok(guard);
     }
     let waited_on = read_holder(slot).map(|mut holder| {
         holder.seen = Some(std::time::Instant::now());
         holder
     });
-    let mut outcome = bounded(
-        what,
-        budget,
-        false,
-        async move { Ok(lock.lock_owned().await) },
-    )
-    .await;
+    let waiting = WaiterMark::new(slot, what, budget, viewer);
+    let mut outcome = bounded(what, budget, false, wait).await;
+    drop(waiting);
     if let Err(err) = outcome.as_mut() {
         annotate_store_busy(err, slot, waited_on.as_ref(), viewer);
     }
@@ -464,6 +561,114 @@ pub(super) fn annotate_store_busy(
     }
 }
 
+/// How many reads may be inside the engine at once. Reads share the store
+/// turn, but every read scan pins pages in the one buffer pool: on lbug
+/// 0.23.1, 8 concurrent readers on a 1.27 GB copy of a real store
+/// (768-wide vectors) with a 512 MiB buffer pool failed some reads with
+/// "buffer pool is full" even with no writer. 4 keeps reads concurrent
+/// without that. A read that still runs out of pool beside another read is
+/// reported busy ([`read_pool_full_as_busy`]), so its caller retries.
+pub(super) const MAX_CONCURRENT_READS: usize = 4;
+
+/// What a [`ReadTurn`] holds: the shared side of the store turn plus one read
+/// permit.
+pub(super) struct ReadGuard {
+    pub(super) _shared: tokio::sync::OwnedRwLockReadGuard<()>,
+    pub(super) _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Tells a read whether any other read on the same database was inside the
+/// engine at some point while it ran, including one that has since finished.
+#[derive(Default)]
+pub(super) struct ReadOverlap {
+    counts: std::sync::Mutex<ReadCounts>,
+}
+
+#[derive(Default)]
+pub(super) struct ReadCounts {
+    /// Reads inside the engine now.
+    pub(super) running: usize,
+    /// Reads that ever entered it.
+    pub(super) started: u64,
+}
+
+impl ReadOverlap {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, ReadCounts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One read inside the engine, from just before it opens its connection until
+/// this drops.
+pub(super) struct RunningRead {
+    reads: Arc<ReadOverlap>,
+    /// Another read was already running when this one started.
+    joined_others: bool,
+    /// `ReadCounts::started` just after this read started.
+    started: u64,
+}
+
+impl RunningRead {
+    pub(super) fn start(reads: Arc<ReadOverlap>) -> Self {
+        let (joined_others, started) = {
+            let mut counts = reads.lock();
+            let joined_others = counts.running > 0;
+            counts.running += 1;
+            counts.started += 1;
+            (joined_others, counts.started)
+        };
+        Self {
+            reads,
+            joined_others,
+            started,
+        }
+    }
+
+    /// Whether another read has overlapped this one so far: it was running
+    /// when this one started, or has started since.
+    pub(super) fn overlapped(&self) -> bool {
+        self.joined_others || self.reads.lock().started != self.started
+    }
+}
+
+impl Drop for RunningRead {
+    fn drop(&mut self) {
+        self.reads.lock().running -= 1;
+    }
+}
+
+/// A read that ran out of buffer pool while another read overlapped it is
+/// reported as [`StoreBusy`], so callers retry it like any busy store: the
+/// other read may have held the pages it needed, and a read changes nothing.
+/// A read that had the pool to itself does not fit it, and a retry would fail
+/// the same way, so it keeps the engine's error. Any other error passes
+/// through unchanged.
+///
+/// `overlapped` is [`RunningRead::overlapped`] as of the end of the statement.
+pub(super) fn read_pool_full_as_busy(
+    what: &str,
+    budget: std::time::Duration,
+    overlapped: bool,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some(text) = pool_full_text(&e) else {
+        return e;
+    };
+    if !overlapped {
+        return e;
+    }
+    StoreBusy {
+        operation: what.to_string(),
+        budget,
+        // The statement has ended and changed nothing, so a caller may retry
+        // it as freely as one that was never sent.
+        dispatched: false,
+        held_by: None,
+        reason: Some(text),
+    }
+    .into()
+}
+
 /// How long a read may wait for the store's one turn before it is told the
 /// database is busy. Reads are milliseconds once they hold the turn, so a
 /// quarter second of queueing means a statement is genuinely stuck; waiting
@@ -483,10 +688,15 @@ pub struct StoreBusy {
     pub(super) budget: std::time::Duration,
     /// Whether the deadline fired after a statement was dispatched. A caller
     /// that only failed to acquire the turn must not be told a statement may
-    /// still be running: nothing was sent to the engine.
+    /// still be running: nothing was sent to the engine. False too with a
+    /// `reason`: that read has ended.
     pub(super) dispatched: bool,
     /// Who held the turn when this caller gave up, as this caller may see it.
     pub(super) held_by: Option<String>,
+    /// Why the store was busy when it was not a timeout: a read that ran out
+    /// of buffer pool beside another read ([`read_pool_full_as_busy`]).
+    /// `None` means the turn or the statement outstayed `budget`.
+    pub(super) reason: Option<String>,
 }
 
 impl std::fmt::Display for StoreBusy {
@@ -496,6 +706,15 @@ impl std::fmt::Display for StoreBusy {
         } else {
             format!("{}ms", self.budget.as_millis())
         };
+        if let Some(reason) = &self.reason {
+            return write!(
+                f,
+                "the database is busy: {} ran out of buffer pool, and at least one other read \
+                 ran at the same time and may have been using it ({}). A read changes nothing, \
+                 so retrying is safe.",
+                self.operation, reason
+            );
+        }
         let recovery = if self.dispatched {
             "The statement may still be running, so read the record back before retrying."
         } else {
@@ -525,6 +744,7 @@ impl StoreBusy {
             budget: READ_TURN_BUDGET,
             dispatched,
             held_by: None,
+            reason: None,
         })
     }
 }
@@ -559,6 +779,7 @@ pub(crate) fn store_busy_error_for_test(
         budget,
         dispatched,
         held_by: None,
+        reason: None,
     }
     .into()
 }
@@ -661,12 +882,14 @@ pub(super) async fn bounded<T>(
             budget: limit,
             dispatched,
             held_by: None,
+            reason: None,
         }
         .into()),
     }
 }
 
 use super::CheckpointLatch;
+use super::CheckpointRun;
 use super::Dirty;
 use super::ENGINE_CALLS_FINISHED;
 use super::ENGINE_CALLS_STARTED;
@@ -683,6 +906,7 @@ use super::cap_lock_path_for;
 use super::compute_cap_lock_deadline;
 use super::engine_stats;
 use super::explain_engine_error;
+use super::guarded_checkpoint;
 use super::is_write_collision;
 use super::measure_store_bytes_at;
 use super::migration_write_budget;
@@ -865,7 +1089,7 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        let write_lock = Arc::clone(&self.write_lock);
+        let store_turn = Arc::clone(&self.store_turn);
         let caller = current_store_caller();
         let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
@@ -895,7 +1119,8 @@ impl LadybugStore {
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
         let guard = wait_for_turn(
-            write_lock,
+            || Arc::clone(&store_turn).try_write_owned().ok(),
+            async { Ok(Arc::clone(&store_turn).write_owned().await) },
             &self.turn_holder,
             what,
             queue_wait_budget,
@@ -1004,9 +1229,10 @@ impl LadybugStore {
             }
 
             // The turn orders our own writers and the file lock orders every
-            // other handle that honours the cap. A background checkpoint can
-            // still collide at the engine, so wait and retry rather than
-            // handing the caller a failure it can do nothing about.
+            // other handle that honours the cap. A write transaction opened
+            // outside the turn can still collide at the engine, so wait and
+            // retry rather than handing the caller a failure it can do
+            // nothing about.
             let mut attempt = 0;
             loop {
                 let (returned, result) = Self::write_owning_turn(
@@ -1069,10 +1295,10 @@ impl LadybugStore {
         db: Arc<Database>,
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
-        turn: StoreTurn,
+        turn: WriteTurn,
         cap_guard: Option<Arc<std::fs::File>>,
         f: F,
-    ) -> Result<(StoreTurn, Result<T>)>
+    ) -> Result<(WriteTurn, Result<T>)>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -1127,10 +1353,11 @@ impl LadybugStore {
         what: &'static str,
         budget: std::time::Duration,
         site: &'static std::panic::Location<'static>,
-    ) -> Result<StoreTurn> {
+    ) -> Result<WriteTurn> {
         let caller = current_store_caller();
         let guard = wait_for_turn(
-            Arc::clone(&self.write_lock),
+            || Arc::clone(&self.store_turn).try_write_owned().ok(),
+            async { Ok(Arc::clone(&self.store_turn).write_owned().await) },
             &self.turn_holder,
             what,
             budget,
@@ -1154,8 +1381,56 @@ impl LadybugStore {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 warn_if_still_held(&slot, &mut logged);
+                warn_if_waiter_stalled(&slot);
             }
         }
+    }
+
+    /// Waits for a read turn: a read permit (see [`MAX_CONCURRENT_READS`])
+    /// and then the shared side of the store turn, both inside one bounded
+    /// budget, so time spent waiting for a permit counts against the same
+    /// deadline as waiting out a writer.
+    ///
+    /// The permit is taken first so a reader queued for a permit does not
+    /// already hold the read side and keep a waiting writer out. Nothing is
+    /// dispatched here, so giving up leaks nothing.
+    async fn acquire_read_turn_within(
+        &self,
+        what: &'static str,
+        budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
+    ) -> Result<ReadTurn> {
+        let caller = current_store_caller();
+        let guard = wait_for_turn(
+            || {
+                let permit = Arc::clone(&self.read_permits).try_acquire_owned().ok()?;
+                let shared = Arc::clone(&self.store_turn).try_read_owned().ok()?;
+                Some(ReadGuard {
+                    _shared: shared,
+                    _permit: permit,
+                })
+            },
+            async {
+                let permit = Arc::clone(&self.read_permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the read permits were closed: {e}"))?;
+                let shared = Arc::clone(&self.store_turn).read_owned().await;
+                Ok(ReadGuard {
+                    _shared: shared,
+                    _permit: permit,
+                })
+            },
+            &self.turn_holder,
+            what,
+            budget,
+            caller.as_ref(),
+        )
+        .await?;
+        Ok(StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller),
+            guard,
+        ))
     }
 
     /// Runs one read with a bounded wait for the turn.
@@ -1192,17 +1467,21 @@ impl LadybugStore {
     {
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
-        // Held across the engine call on purpose: lbug's C++
-        // DictionaryColumn::scan / BufferManager::optimisticRead segfaults
-        // when a read Connection races a concurrent write Connection on the
-        // same Database, so a reader must not enter the engine while a
-        // writer holds the turn. As in `write_owning_turn`, the guard lives
-        // inside the blocking task, so a dropped await cannot release it
-        // while a statement is still running.
+        let read_overlap = Arc::clone(&self.read_overlap);
+        // Reads share the turn, writes exclude it. Commit 76be834a made every
+        // read take the turn across the engine call because lbug 0.20.4
+        // segfaulted in DictionaryColumn::scan / BufferManager::optimisticRead
+        // when a read Connection raced a concurrent write Connection on the
+        // same Database. That rule stands: a reader never enters the engine
+        // while a writer holds the turn. Readers no longer queue behind each
+        // other, only behind writers, and at most MAX_CONCURRENT_READS of
+        // them are inside the engine at once. As in `write_owning_turn`, the
+        // guard lives inside the blocking task, so a dropped await cannot
+        // release it while a statement is still running.
         #[cfg(test)]
         self.read_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let turn = match self.acquire_write_turn_within(what, budget, site).await {
+        let turn = match self.acquire_read_turn_within(what, budget, site).await {
             Ok(turn) => turn,
             Err(err) => {
                 if is_store_busy(&err) {
@@ -1223,15 +1502,21 @@ impl LadybugStore {
             if let Err(e) = crate::crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
             }
+            let running = RunningRead::start(read_overlap);
+            let mut overlapped = false;
             let outcome = (|| -> Result<T> {
-                let conn = Connection::new(&db)?;
+                let conn =
+                    Connection::new(&db).inspect_err(|_| overlapped = running.overlapped())?;
                 let result = f(&conn);
+                // Asked before anything else: a read that starts while this
+                // one's error is handled did not compete with it for pages.
+                overlapped = running.overlapped();
                 if let Err(e) = &result {
                     stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
-            .map_err(explain_engine_error);
+            .map_err(|e| read_pool_full_as_busy(what, budget, overlapped, explain_engine_error(e)));
             // Counted here rather than after the await: the await is what a
             // deadline drops, and the whole question is whether the work
             // outlives the caller that stopped waiting for it.
@@ -1240,6 +1525,43 @@ impl LadybugStore {
         })
         .await
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))?
+    }
+
+    /// Runs our CHECKPOINT with the store to itself: it holds the write side
+    /// of the turn inside the blocking task, so no read or write of this
+    /// process runs beside it. It waits for the turn no longer than a read
+    /// does, so a checkpoint never holds up reads queued behind it for long;
+    /// the periodic caller tries again later.
+    pub(super) async fn checkpoint_holding_the_turn(&self) -> Result<CheckpointRun> {
+        let turn = match self
+            .acquire_write_turn_within(
+                "checkpointing the database",
+                READ_TURN_BUDGET,
+                std::panic::Location::caller(),
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                if is_store_busy(&err) {
+                    READ_TURNS_BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(err);
+            }
+        };
+        let latch = self.checkpoints.clone();
+        // No dirty mark and no cap guard: a checkpoint is not a write that a
+        // later checkpoint must flush, and it must run on a full store.
+        let (_turn, run) = Self::write_owning_turn(
+            self.db.clone(),
+            latch.clone(),
+            None,
+            turn,
+            None,
+            move |conn| Ok(guarded_checkpoint(conn, &latch)),
+        )
+        .await?;
+        run
     }
 
     /// Runs one piece of database work on a blocking thread.
@@ -1280,10 +1602,10 @@ impl LadybugStore {
             .await
     }
 
-    /// Tests only: take the store turn, as a long read elsewhere would.
+    /// Tests only: take the store turn, as a long write elsewhere would.
     #[cfg(test)]
-    pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.write_lock).lock_owned().await
+    pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.store_turn).write_owned().await
     }
 
     /// Tests only: how many read turns this store has been asked for, busy

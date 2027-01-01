@@ -79,7 +79,7 @@ async fn declared_targets_resolve_together_as_they_do_one_by_one() {
                 let together = resolve_declared_targets(
                     conn,
                     namespace,
-                    Ok(active_generation_of(conn, namespace)),
+                    active_generation_of(conn, namespace).map_err(|e| e.to_string()),
                     targets.iter().map(String::as_str),
                 );
                 let own_prefix = format!("{namespace}::");

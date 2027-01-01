@@ -300,7 +300,7 @@ async fn locked_unknown_stamp_step_reattests_and_skips_store_with_landed_row() {
 
     // One row lands through a second LadybugStore instance on
     // the same database — the cross-instance shape (N1): that
-    // instance's per-Self write_lock shares no turn with the
+    // instance's per-Self store_turn shares no turn with the
     // instance that will run the stamp step. The fixtures
     // support sequential handles only, so the writer is dropped
     // before the stamping instance opens; the state the stamp

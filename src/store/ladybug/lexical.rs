@@ -1051,6 +1051,18 @@ impl LadybugStore {
             let idx = guard.as_ref().expect("tantivy open");
             idx.rebuild_scoped(&rows_data, namespace)?
         };
+        {
+            let mut failed = self
+                .tantivy_refresh_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match namespace {
+                Some(ns) => {
+                    failed.remove(ns);
+                }
+                None => failed.clear(),
+            }
+        }
         Ok((indexed, crate::lexical::INDEX_VERSION.to_string()))
     }
 
@@ -1059,8 +1071,8 @@ impl LadybugStore {
     ///
     /// Best-effort by design: the graph flip already committed, and every
     /// lexical read re-checks the row's generation against the pointers, so a
-    /// failed refresh delays index hygiene but cannot surface a stale row. The
-    /// next load/rebuild retries.
+    /// failed refresh cannot surface a stale row. It can leave out rows the
+    /// pointer reaches again, so the next search of the namespace retries it.
     pub(super) async fn refresh_lexical_after_pointer_change(&self, namespace: &str) {
         // Hold the refresh lock across invalidation and rebuild: a concurrent
         // rebuild that fetched the pre-publish rows waits here instead of
@@ -1074,6 +1086,10 @@ impl LadybugStore {
             .is_some();
         if tantivy_open && let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
             tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
+            self.tantivy_refresh_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(namespace.to_string());
         }
     }
 
@@ -1273,11 +1289,17 @@ impl LadybugStore {
             return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
         }
         self.init(namespace).await?;
-        if self
-            .tantivy_lexical
-            .read()
+        let refresh_failed = self
+            .tantivy_refresh_failed
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+            .contains(namespace);
+        if refresh_failed
+            || self
+                .tantivy_lexical
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
         {
             let _ = self.rebuild_tantivy_lexical(Some(namespace)).await?;
         }

@@ -15,8 +15,16 @@ fn database_path_aliases_share_writer_and_stage_sidecars() {
     let shared = db_alias_state(&database);
     let first_state = std::sync::Arc::clone(&first.store_state);
     assert!(
-        Arc::ptr_eq(&first.write_lock, &shared.write_lock),
+        Arc::ptr_eq(&first.store_turn, &shared.store_turn),
         "the constructor must assign the shared writer to each handle"
+    );
+    assert!(
+        Arc::ptr_eq(&first.read_permits, &shared.read_permits),
+        "the read cap is per database, not per handle"
+    );
+    assert!(
+        Arc::ptr_eq(&first.read_overlap, &shared.read_overlap),
+        "a read must see overlapping reads from every handle"
     );
     assert!(
         std::sync::Arc::strong_count(&first_state) >= 1,
@@ -37,8 +45,16 @@ fn database_path_aliases_share_writer_and_stage_sidecars() {
     );
     let second = LadybugStore::for_testing(&alias, 4).unwrap();
     assert!(
-        Arc::ptr_eq(&second.write_lock, &shared.write_lock),
+        Arc::ptr_eq(&second.store_turn, &shared.store_turn),
         "a store opened through the alias must inherit the same writer"
+    );
+    assert!(
+        Arc::ptr_eq(&second.read_permits, &shared.read_permits),
+        "the read cap is per database, not per handle"
+    );
+    assert!(
+        Arc::ptr_eq(&second.read_overlap, &shared.read_overlap),
+        "a read must see overlapping reads from every handle"
     );
     assert!(
         !Arc::ptr_eq(&first_state, &second.store_state),

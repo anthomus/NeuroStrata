@@ -683,13 +683,28 @@ pub(super) fn estimate_action_write_bytes(
     })
 }
 
+/// The text of an error that says the engine ran out of buffer pool, or `None`
+/// for any other error. The whole chain is checked: a caller's `.context(..)`
+/// hides the engine's message from `to_string()`, so the matching cause is
+/// then appended to the outer text.
+pub(super) fn pool_full_text(e: &anyhow::Error) -> Option<String> {
+    const POOL_FULL: &str = "buffer pool is full";
+    let outer = e.to_string();
+    if outer.contains(POOL_FULL) {
+        return Some(outer);
+    }
+    e.chain()
+        .map(ToString::to_string)
+        .find(|cause| cause.contains(POOL_FULL))
+        .map(|cause| format!("{outer}: {cause}"))
+}
+
 /// An engine error that says the buffer pool was too small, with what to do
 /// about it. Any other error passes through unchanged.
 pub(super) fn explain_engine_error(e: anyhow::Error) -> anyhow::Error {
-    let text = e.to_string();
-    if !text.contains("buffer pool is full") {
+    let Some(text) = pool_full_text(&e) else {
         return e;
-    }
+    };
     let bytes = BUFFER_POOL_BYTES_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
     let in_use = if bytes == 0 {
         "engine-sized".to_string()
@@ -904,7 +919,8 @@ pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Times the engine refused a second write transaction.
 pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Reads that gave up waiting for the store turn before an engine call began.
+/// Reads and checkpoints that gave up waiting for the store turn before an
+/// engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Held by every test that makes a read give up busy, so the test that

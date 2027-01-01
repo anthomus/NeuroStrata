@@ -6,7 +6,11 @@ fn slot() -> HolderSlot {
 }
 
 /// A store turn held through `slot`, as the read and write paths hold it.
-fn turn(slot: &HolderSlot, what: &'static str, caller: Option<StoreCaller>) -> StoreTurn {
+fn turn(
+    slot: &HolderSlot,
+    what: &'static str,
+    caller: Option<StoreCaller>,
+) -> StoreTurn<tokio::sync::OwnedMutexGuard<()>> {
     let guard = Arc::new(tokio::sync::Mutex::new(()))
         .try_lock_owned()
         .expect("the turn is free");
@@ -27,6 +31,7 @@ fn busy_reading() -> anyhow::Error {
         budget: Duration::from_millis(250),
         dispatched: false,
         held_by: None,
+        reason: None,
     }
     .into()
 }
@@ -57,8 +62,11 @@ fn a_mark_names_its_holder_and_clears_only_its_own_token() {
     );
     assert!(text.contains("(mcp:a ns=alpha)"), "{text}");
 
-    // A later holder overwrites the slot; the earlier mark must not clear it.
+    // A second reader shares the turn: the oldest is named while it is
+    // inside, and its mark takes out only itself.
     let second = HolderMark::claim(&slot, "second", site, None);
+    let text = described(&slot).expect("both hold");
+    assert!(text.starts_with("first at "), "{text}");
     drop(first);
     let text = described(&slot).expect("second still holds");
     assert!(text.starts_with("second at "), "{text}");
@@ -120,8 +128,8 @@ fn a_long_turn_is_logged_with_its_namespace() {
         caller("mcp:neurostrata_context_plan", Some("other-project")),
     );
     {
-        let mut held = slot.holder.lock().unwrap();
-        let holder = held.as_mut().expect("held");
+        let mut held = slot.holders.lock().unwrap();
+        let holder = held.first_mut().expect("held");
         holder.since = std::time::Instant::now()
             .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
             .expect("the clock is past three seconds");
@@ -139,6 +147,51 @@ fn a_long_turn_is_logged_with_its_namespace() {
     );
 }
 
+/// A call granted the turn but not run again keeps everyone out and is in
+/// no holder list; only the list of waiting calls can name it.
+#[tokio::test]
+async fn a_waiting_call_that_is_not_run_is_logged() {
+    let slot = slot();
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let held = Arc::clone(&lock).write_owned().await;
+    let viewer = caller("mcp:neurostrata_context_plan", Some("other-project"));
+    let mut call = Box::pin(wait_for_turn(
+        || None,
+        async { Ok(Arc::clone(&lock).read_owned().await) },
+        &slot,
+        "reading the database",
+        Duration::from_millis(250),
+        viewer.as_ref(),
+    ));
+    assert!(futures::poll!(&mut call).is_pending());
+    // Granted now, but the call is not polled.
+    drop(held);
+    assert!(lock.try_write().is_err(), "the idle call keeps the turn");
+
+    let log = |waited: Duration| {
+        slot.waiters.lock().unwrap()[0].since = std::time::Instant::now()
+            .checked_sub(waited)
+            .expect("the clock is past the wait");
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || warn_if_waiter_stalled(&slot));
+        logs.text()
+    };
+    assert_eq!(log(Duration::from_secs(1)), "");
+    let text = log(Duration::from_secs(3));
+    assert!(
+            text.contains(
+                "store waiter stalled: reading the database (mcp:neurostrata_context_plan ns=other-project) for 3.0s"
+            ),
+            "{text}"
+        );
+    assert!(text.contains("Listed holder: nobody"), "{text}");
+    assert_eq!(log(Duration::from_secs(4)), "", "not due again yet");
+
+    drop(call);
+    assert!(slot.waiters.lock().unwrap().is_empty());
+    assert!(lock.try_write().is_ok());
+}
+
 /// The slot clears before the turn is released, but the long-turn line
 /// is written after it, so a slow log sink never holds the turn.
 #[test]
@@ -153,8 +206,8 @@ fn a_long_turn_is_logged_after_the_turn_is_released() {
         guard,
     );
     {
-        let mut held = slot.holder.lock().unwrap();
-        let holder = held.as_mut().expect("held");
+        let mut held = slot.holders.lock().unwrap();
+        let holder = held.first_mut().expect("held");
         holder.since = std::time::Instant::now()
             .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
             .expect("the clock is past three seconds");
@@ -450,8 +503,8 @@ fn a_turn_still_held_is_logged_before_it_is_released() {
         logs.text()
     };
     let held_for = |secs: u64| {
-        let mut held = slot.holder.lock().unwrap();
-        held.as_mut().expect("held").since = std::time::Instant::now()
+        let mut held = slot.holders.lock().unwrap();
+        held.first_mut().expect("held").since = std::time::Instant::now()
             .checked_sub(Duration::from_secs(secs))
             .expect("the clock is past a minute");
     };
@@ -491,8 +544,8 @@ async fn the_turn_watch_logs_a_held_turn_that_nobody_waits_for() {
         .await
         .expect("turn is free");
     {
-        let mut held = store.turn_holder.holder.lock().unwrap();
-        held.as_mut().expect("held").since = std::time::Instant::now()
+        let mut held = store.turn_holder.holders.lock().unwrap();
+        held.first_mut().expect("held").since = std::time::Instant::now()
             .checked_sub(Duration::from_secs(60))
             .expect("the clock is past a minute");
     }
@@ -1499,7 +1552,7 @@ async fn a_write_that_times_out_holding_the_turn_does_not_name_itself() {
 
     // Let the statement finish so the turn is free before cleanup.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+    while Arc::clone(&store.store_turn).try_write_owned().is_err() {
         assert!(std::time::Instant::now() < deadline, "turn never released");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1546,7 +1599,7 @@ async fn the_mark_outlives_a_caller_that_stops_waiting() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // The slot clears just before the turn guard drops, so the turn follows shortly.
-    while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+    while Arc::clone(&store.store_turn).try_write_owned().is_err() {
         assert!(
             std::time::Instant::now() < deadline,
             "the turn was never released"

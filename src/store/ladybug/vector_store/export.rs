@@ -24,7 +24,7 @@ impl LadybugStore {
             // Every id actually pushed into `nodes`: edges must never dangle
             // toward an unexported, superseded, archived or conflicting row.
             let mut exported_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let active_gens = all_active_generations(conn);
+            let active_gens = all_active_generations(conn)?;
             let query_nodes = "MATCH (n:Memory) RETURN n.id, n.namespace, n.memory_type, n.content, n.location, n.metadata;";
             let result_nodes = conn.query(query_nodes)?;
 

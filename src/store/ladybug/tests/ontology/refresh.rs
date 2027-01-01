@@ -495,7 +495,7 @@ async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
         "the successful refresh seeds the cache"
     );
 
-    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let held = Arc::clone(&store.store_turn).write_owned().await;
     store.refresh_ontology("probe").await;
     drop(held);
 

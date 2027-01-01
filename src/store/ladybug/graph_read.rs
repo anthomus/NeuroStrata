@@ -255,7 +255,7 @@ impl LadybugStore {
         let forms = forms.to_vec();
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let active_gens = active_generations_of(conn, &namespace);
+            let active_gens = active_generations_of(conn, &namespace)?;
             let now = chrono::Utc::now().timestamp();
 
             let parse_meta = |raw: &str| -> Value { parse_metadata_or_warn(raw, "metadata") };
@@ -424,7 +424,7 @@ pub(super) fn fetch_related_subgraph(
 
     let safe_ns = escape_ladybug_string(namespace);
     let now = chrono::Utc::now().timestamp();
-    let active_gens = active_generations_of(conn, namespace);
+    let active_gens = active_generations_of(conn, namespace)?;
     let generation = active_gens.iter().copied().max().unwrap_or(0);
 
     let allowed: std::collections::HashSet<&str> = if relations.is_empty() {
@@ -765,14 +765,14 @@ impl LadybugStore {
                 let now = chrono::Utc::now().timestamp();
                 let active_gens: std::collections::HashSet<u64> = match &source_str {
                     Some(s) => {
-                        let g = active_generation_of_source(conn, &ns, s);
+                        let g = active_generation_of_source(conn, &ns, s)?;
                         if g > 0 {
                             [g].into_iter().collect()
                         } else {
                             std::collections::HashSet::new()
                         }
                     }
-                    None => active_generations_of(conn, &ns),
+                    None => active_generations_of(conn, &ns)?,
                 };
                 let mut related: Vec<Value> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();

@@ -3,6 +3,8 @@ use lbug::Connection;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::limits::pool_full_text;
+
 /// The buffer-pool latch (#198, surfaced by #211).
 ///
 /// A checkpoint that runs out of buffer pool stops checkpointing for the rest
@@ -297,7 +299,9 @@ pub(super) fn stop_checkpoints_after_failure(
     err: &anyhow::Error,
     explicit: bool,
 ) {
-    let text = err.to_string();
+    // The whole chain is read for a full pool: a caller's `.context(..)` can
+    // hide the engine's message from `to_string()`.
+    let text = pool_full_text(err).unwrap_or_else(|| err.to_string());
     let Some(kind) = latching_failure(&text) else {
         return;
     };
@@ -446,8 +450,8 @@ pub(super) enum CheckpointRun {
 }
 
 /// Our CHECKPOINT, skipped once checkpoints are stopped and stopping them on
-/// a failure that latches. Runs under the connection lock, so a write that
-/// stopped them while this waited is seen.
+/// a failure that latches. Every caller holds the write side of `store_turn`,
+/// so a write that stopped them while this waited is seen.
 pub(super) fn guarded_checkpoint(conn: &Connection, latch: &CheckpointLatch) -> CheckpointRun {
     let was_stopped = latch.is_stopped();
     if was_stopped && !latch.take_probe() {

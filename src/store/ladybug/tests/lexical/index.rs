@@ -154,6 +154,47 @@ async fn lexical_mutations_keep_a_loaded_index_in_step() {
     );
 }
 
+/// A refused load must leave the namespace unloaded, so that the next
+/// searches load it, here two at once, and find its rows.
+#[tokio::test]
+async fn searches_after_a_refused_load_fill_the_index() {
+    let dir = std::env::temp_dir().join(format!("ns-refused-load-{}", uuid::Uuid::new_v4()));
+    let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+    store.init("probe").await.expect("create the schema");
+    for n in 0..3 {
+        let mut payload = retired_test_payload("fact", "owner", json!({}));
+        payload.content = format!("keyword row {n}");
+        store
+            .upsert(
+                "probe",
+                &format!("row-{n}"),
+                vec![1.0, 0.0, 0.0, 0.0],
+                payload,
+            )
+            .await
+            .unwrap();
+    }
+    let is_loaded = || store.lexical_loaded.read().unwrap().contains("probe");
+    assert!(!is_loaded());
+
+    let held = store.hold_turn_for_tests().await;
+    let refused = store.ensure_lexical_loaded("probe").await;
+    assert!(is_store_busy(&refused.expect_err("the turn is held")));
+    assert!(!is_loaded(), "a refused load must not count as one");
+    drop(held);
+
+    let (first, second) = tokio::join!(
+        store.ensure_lexical_loaded("probe"),
+        store.ensure_lexical_loaded("probe")
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(is_loaded());
+    let mut index = store.lexical.write().unwrap();
+    let rows = index.remove_where("probe", |doc| doc.content.starts_with("keyword row"));
+    assert_eq!(rows, 3);
+}
+
 /// Two searches can load a namespace at the same time. The later load must
 /// leave the rows alone that are there already: replacing them all took
 /// most of a minute on a real project. It still brings a newer row.
