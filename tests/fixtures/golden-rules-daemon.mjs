@@ -899,7 +899,9 @@ export function hookRunnerHost({
           name === 'neurostrata_context_plan'
             ? state.answer(args)
             : name === 'neurostrata_guard_validate'
-              ? (state.guard ?? { verdict: { bucket: 'Pass' } })
+              ? (state.guard ?? {
+                  verdict: { bucket: 'SandboxPassHighFidelity' }
+                })
               : name === 'neurostrata_task_list'
                 ? (state.listing ?? { tasks: [] })
                 : { tasks: [] }

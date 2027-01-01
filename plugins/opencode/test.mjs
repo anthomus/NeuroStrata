@@ -266,7 +266,7 @@ function createMockDaemonServer(port = 0) {
                   content: [
                     {
                       type: 'text',
-                      text: '{"verdict":{"bucket":"Pass"},"rule_ids_triggered":[]}'
+                      text: '{"verdict":{"bucket":"SandboxPassHighFidelity"},"rule_ids_triggered":[]}'
                     }
                   ]
                 })
@@ -3378,7 +3378,12 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
                   { name: 'neurostrata_guard_validate' },
                   { name: 'neurostrata_task_create' }
                 ],
-                content: [{ type: 'text', text: '{"verdict":"allow"}' }]
+                content: [
+                  {
+                    type: 'text',
+                    text: '{"verdict":{"bucket":"SandboxPassHighFidelity"}}'
+                  }
+                ]
               }
             })
       )
