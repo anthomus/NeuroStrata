@@ -21,19 +21,35 @@ yarn add @neurostrata/codex-plugin
 
 Then configure your Codex CLI to load this plugin.
 
+## MCP server
+
+Codex finds the NeuroStrata tools through an `[mcp_servers.neurostrata]` entry, in your own Codex config or, for a trusted project, in `.codex/config.toml`. Register it once with:
+
+```bash
+codex mcp add neurostrata -- /absolute/path/to/neurostrata-mcp
+```
+
+That writes this entry to your own Codex config:
+
+```toml
+[mcp_servers.neurostrata]
+command = "/absolute/path/to/neurostrata-mcp"
+```
+
+NeuroStrata does not write the entry. When it wires the Codex plugin (`neurostrata-mcp hooks install`, `neurostrata_bootstrap`, `neurostrata_task_setup`, `neurostrata_get_snapshot`), it checks both files. With no entry, `hooks install` and the snapshot print the command above with this program's path. If either file has a broken entry, or one whose absolute `command` does not exist or is not a file, they name that file for you to fix; the `command` of an entry with `enabled = false` is not looked up. For a project entry that sets a broken `command` or `url`, `codex mcp add` would not help, since a trusted project's `.codex/config.toml` overrides your own config; a stale `command` in your own config can be re-added with it.
+
+Codex reads a project's `.codex/config.toml` only when the project is trusted.
+
 ## Configuration
 
 The plugin reads from `~/.codex/config.toml` or accepts inline config:
 
 ```toml
 # ~/.codex/config.toml
-[mcp.neurostrata]
-endpoint = "http://127.0.0.1:34343/mcp"
-
 [plugins.neurostrata-codex]
 namespace = "NeuroStrata"
 endpoint = "http://127.0.0.1:34343/mcp"
-bearerToken = null  # or path to token file
+# bearerToken = "..."  # or tokenFile = "/path/to/token"
 strictMode = true
 requestTimeoutMs = 5000
 
@@ -44,16 +60,16 @@ injectReminder = true
 
 ### Config fields
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `namespace` | `"NeuroStrata"` | Memory namespace |
-| `endpoint` | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint |
-| `bearerToken` | `null` | Bearer token (or use `tokenFile`) |
-| `tokenFile` | `null` | Path to daemon token file |
-| `strictMode` | `true` | Enforce Zero-Action Start guard validation |
-| `requestTimeoutMs` | `5000` | MCP round-trip timeout |
-| `intentDetection.enabled` | `true` | Detect task intent markers |
-| `intentDetection.injectReminder` | `true` | Nudge to create tasks |
+| Field                            | Default                        | Description                                |
+| -------------------------------- | ------------------------------ | ------------------------------------------ |
+| `namespace`                      | `"NeuroStrata"`                | Memory namespace                           |
+| `endpoint`                       | `"http://127.0.0.1:34343/mcp"` | MCP daemon endpoint                        |
+| `bearerToken`                    | `null`                         | Bearer token (or use `tokenFile`)          |
+| `tokenFile`                      | `null`                         | Path to daemon token file                  |
+| `strictMode`                     | `true`                         | Enforce Zero-Action Start guard validation |
+| `requestTimeoutMs`               | `5000`                         | MCP round-trip timeout                     |
+| `intentDetection.enabled`        | `true`                         | Detect task intent markers                 |
+| `intentDetection.injectReminder` | `true`                         | Nudge to create tasks                      |
 
 ## Codex CLI `~/.codex/config.toml` MCP + Plugin Setup
 
@@ -93,14 +109,6 @@ When `subagent`/`Task`/`spawn_agent` operations are performed, the plugin auto-i
 
 - Namespace and active task ID
 - Mandatory Graph-First Lookup Rule (before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_search_memory` (`include_related: true`), or `neurostrata_sparql_query` to inspect governing rules and AST call/import edges)
-
-## CLI Commands
-
-| Command | Description |
-|---------|-------------|
-| `codex init` | Initialize plugin in current project |
-| `codex status` | Show plugin adapter status |
-| `codex reset` | Reset plugin state (test hook) |
 
 ## Development
 
