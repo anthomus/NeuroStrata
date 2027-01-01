@@ -8822,9 +8822,10 @@ async fn get_snapshot_reading_with_delivery(
         &golden_rules,
         golden_read_failure.as_deref(),
     );
-    // A session is shown where its own work stopped: the latest handoff of
-    // the tasks it holds (one it inherited on `/clear` included) and of the
-    // folder's tasks whose claim ended. Absent without a session.
+    // A session is shown where its own work stopped: at most one handoff,
+    // the newest of the tasks it holds (one it inherited on `/clear`
+    // included), else the newest of the folder's tasks no session works on.
+    // Absent without a session.
     let mut handoffs_line = String::new();
     if let Some(root_str) = &inferred_root {
         let is_active = |m: &SearchResult| {
@@ -8882,8 +8883,13 @@ async fn get_snapshot_reading_with_delivery(
         // Computed after the renewal above (P3-16): one reply must not show
         // a task as both an ended folder claim and the caller's kept claim.
         if let Some(session) = session_id.as_deref() {
-            let handoffs =
-                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            let handoffs = crate::task::session_events::handoffs_for(
+                &all_memories,
+                session,
+                root_str,
+                &snapshot_principal,
+                now,
+            );
             handoffs_line = format!(
                 "handoffs: {}",
                 serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())

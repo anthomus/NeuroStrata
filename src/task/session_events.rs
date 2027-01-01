@@ -42,11 +42,6 @@ pub const HANDOFF_MAX_PATHS: usize = 20;
 /// P3-8): a longer string from the shared queries ledger is not a path the
 /// session looked up, it is planted text, and is dropped.
 pub const HANDOFF_MAX_PATH_CHARS: usize = 512;
-/// The most handoffs one start reply or snapshot names (P3-17).
-pub const HANDOFF_MAX_ITEMS: usize = 20;
-/// How long after a claim ended its handoff note may still be shown to
-/// other sessions in the folder (P2-7): the revive bound, not forever.
-pub const HANDOFF_DISCLOSE_MAX_AGE_SECS: i64 = claim::REVIVE_MAX_AGE_SECS;
 /// Clock-skew bound for client event stamps (F0411): a queued report
 /// flushed late keeps its event time, but only within this skew window —
 /// bounded by skew, not a flat day, so a stale (e.g. 23h-old) event time
@@ -690,7 +685,13 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(
+                &rows,
+                session,
+                &root.to_string_lossy(),
+                principal,
+                now
+            ));
             return out;
         }
         SessionEventKind::End => {
@@ -736,7 +737,13 @@ pub(crate) async fn handle_session_event_at(
                 }
             };
             let mut out = did.into_reply();
-            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            out["handoffs"] = json!(handoffs_for(
+                &rows,
+                session,
+                &root.to_string_lossy(),
+                principal,
+                now
+            ));
             return out;
         }
     }
@@ -2134,66 +2141,98 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
     }))
 }
 
-/// The handoffs a session starting in `folder` should see: its own claimed
-/// tasks' (including one it inherited by handover), and those of in-progress
-/// tasks in the folder whose claim ended recently. Never a task another
-/// session holds, never a folder's ended claim older than
-/// [`HANDOFF_DISCLOSE_MAX_AGE_SECS`] (P2-7), and never the caller's own
-/// ended claim as a folder handoff — that is its active task, not a
-/// disclosure (P3-16). The claim's folder comes from the one derivation,
-/// `scope_of` (P3-11); a live claim whose holder names the session and
-/// records no folder counts everywhere, an ended one only counts in its
-/// folder. At
-/// most [`HANDOFF_MAX_ITEMS`] entries (P3-17).
+/// The handoff a session starting in `folder` should see, at most one (owner
+/// rule edbb7dd8): the newest handoff note among the session's own tasks
+/// (claims it holds, in any folder, stale ones included, and claims its own
+/// end closed, however long ago; showing one revives nothing, and past the
+/// one-hour revival window the session must claim it again). A session with
+/// none of its own gets
+/// the newest handoff note among the folder's tasks that no session is
+/// working on: another session's claim recorded here that has ended or gone
+/// stale, however long ago. Never a task another session holds live. The
+/// claim's folder comes from the one derivation, `scope_of` (P3-11).
 ///
-/// F0534 (#746): the ended arm is deliberately FOLDER-scoped, not
-/// holder-scoped. An ended claim is free work: its handoff is disclosed to
-/// whoever starts in that folder, whichever session held it before, and is
-/// withheld from a starter in another folder even when the old holder is the
-/// starting session. The earlier RETIRED disposition claimed holder scoping;
-/// this note re-scopes it.
+/// Notes are ranked by the event time in their header, not by claim time:
+/// `end` and `compact` write the note on the task the session last worked
+/// on, which need not be its latest claim, and a report delivered late keeps
+/// its event time there while the daemon trusts it (the entry's `at` is the
+/// write time, used only when the header has none). Archived rows and rows
+/// that are not tasks do not count, and only a note the caller may read is
+/// shown. A session with tasks of its own among `rows` never falls through
+/// to another session's handoff, even when it may not read them or they
+/// carry no note. The start and compaction replies pass rows not yet
+/// filtered by visibility; `get_snapshot` passes only rows its caller may
+/// read, as for every other part of the snapshot.
+///
+/// F0534 (#746): the folder arm, for a session with no task of its own, is
+/// deliberately FOLDER-scoped, not holder-scoped. A claim no session works on
+/// is free work: its handoff is disclosed to whoever starts in that folder,
+/// whichever session held it before, and is withheld from a starter in
+/// another folder. A session's own ended claim counts as its own task in any
+/// folder.
+///
+/// The one-hour limit that #730 put on the folder arm (P2-7) is gone: the
+/// next day's session must still get the handoff, and any session can read
+/// the same note with `neurostrata_task_get`. Showing one, not every match,
+/// keeps old unfinished tasks out of the context.
 pub(crate) fn handoffs_for(
     rows: &[SearchResult],
     session: &str,
     folder: &str,
+    principal: &str,
     now: i64,
 ) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut own = Vec::new();
+    let mut free = Vec::new();
     for row in rows {
-        if gate::task_status(row) != Status::InProgress {
+        if !gate::is_task(row)
+            || gate::task_status(row) != Status::InProgress
+            || crate::lexical::archived_flag(&row.payload.metadata)
+        {
             continue;
         }
+        // Read only after ownership: a session's own task it may not read
+        // still means it has a task, so it shows none rather than another
+        // session's.
+        let readable =
+            crate::rebac::can_read_memory(principal, &row.payload.user_id, &row.payload.metadata);
         let Some(value) = row.payload.metadata.get("task") else {
             continue;
         };
         let Some(c) = claim::read_claim(value) else {
             continue;
         };
-        let worktree = claim::scope_of(Some(value)).1.filter(|w| !w.is_empty());
-        let in_folder = worktree
-            .as_ref()
-            .is_some_and(|w| crate::paths::same_location(w, folder));
-        let own = c.ended.is_none()
-            && c.holder.session_id == session
-            && (worktree.is_none() || in_folder);
-        let ended_here = c.ended.is_some()
-            && c.holder.session_id != session
-            && in_folder
-            && c.ended
-                .as_ref()
-                .and_then(|e| gate::age_of_timestamp(&e.at, now))
-                .is_some_and(|age| (0..=HANDOFF_DISCLOSE_MAX_AGE_SECS).contains(&age));
-        if !(own || ended_here) {
+        let state = claim::state(&c, claim::updated_at_of(Some(value), now), now);
+        if c.holder.session_id == session {
+            if c.ended.is_none() || matches!(state, KernelClaimState::EndedByHolderSession) {
+                own.push((row, readable));
+            }
             continue;
         }
-        if let Some(h) = latest_handoff(row) {
-            out.push(h);
-            if out.len() >= HANDOFF_MAX_ITEMS {
-                break;
-            }
+        if matches!(state, KernelClaimState::Live) || !readable {
+            continue;
+        }
+        let in_folder = claim::scope_of(Some(value))
+            .1
+            .filter(|w| !w.is_empty())
+            .is_some_and(|w| crate::paths::same_location(&w, folder));
+        if in_folder {
+            free.push((row, true));
         }
     }
-    out
+    let pool = if own.is_empty() { free } else { own };
+    pool.into_iter()
+        .filter(|(_, readable)| *readable)
+        .filter_map(|(row, _)| latest_handoff(row))
+        .max_by_key(|h| {
+            let note = h["note"].as_str().unwrap_or("");
+            let event = handoff_parts(note)
+                .and_then(|(_, stamp, _)| stamp_epoch(stamp))
+                .or_else(|| h["at"].as_str().and_then(stamp_epoch));
+            (event, h["task_id"].as_str().unwrap_or("").to_string())
+        })
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
