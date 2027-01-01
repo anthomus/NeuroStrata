@@ -27,7 +27,7 @@ use super::is_store_busy;
 use super::key_read_batches;
 use super::parse_metadata_or_warn;
 use super::row_source_key;
-use super::rows_by_id;
+use super::rows_by_id_counting;
 use super::split_scoped_id;
 use super::stop_checkpoints_after_failure;
 use anyhow::Result;
@@ -40,9 +40,10 @@ impl LadybugStore {
     /// How many `linked_files` census queries this store has run.
     ///
     /// The folded census finds the fan-out inside the candidate queries, so
-    /// this moves for the linked rows read by key and for the link query of
-    /// the metadata fallback. It grows by one for every `KEY_READ_BATCH`
-    /// distinct linked rows, not with the hits.
+    /// this moves for the link query of the metadata fallback and for the
+    /// linked rows read by key: at least one read for each edge query that
+    /// finds linked rows not loaded yet, at most `KEY_READ_BATCH` ids in each.
+    /// It does not grow with the hits.
     #[cfg(test)]
     pub fn census_reads(&self) -> u64 {
         self.census_reads.load(std::sync::atomic::Ordering::Relaxed)
@@ -144,11 +145,12 @@ impl<'r, 'db> EdgeRows<'r, 'db> {
 
     pub(super) fn load_hits<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> Result<()> {
         let missing: Vec<&str> = ids.filter(|id| !self.hits.contains_key(*id)).collect();
+        let mut reads = 0;
+        let found = rows_by_id_counting(self.conn, None, missing, &mut reads)?;
         #[cfg(test)]
         {
-            self.hit_reads += key_read_batches(missing.iter().copied()).len();
+            self.hit_reads += reads;
         }
-        let found = rows_by_id(self.conn, None, missing)?;
         self.hits.extend(found);
         Ok(())
     }

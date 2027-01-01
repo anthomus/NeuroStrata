@@ -1839,7 +1839,8 @@ pub(super) fn list_rows_in(
     where_parts.extend(conditions);
     let where_clause = where_parts.join(" AND ");
 
-    // A filter that leaves most rows out is read by key; a whole namespace in
+    // A filtered listing tries by key first; above LISTED_ROWS_BY_KEY matches
+    // it pays an extra id scan, then the whole-row scan. A whole namespace is
     // one scan.
     let filtered = conditioned || listings.iter().any(|listing| listing.by_type);
     let by_key = if filtered { LISTED_ROWS_BY_KEY } else { 0 };

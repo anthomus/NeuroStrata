@@ -226,9 +226,10 @@ pub struct LadybugStore {
     /// grew with the pre-limit hit count. It is folded into the candidate
     /// queries now -- every hit comes back with the ids of its own fan-out --
     /// and the metadata fallback reads its links in one query. The linked rows
-    /// are then read by key, `KEY_READ_BATCH` at a time. This counter covers
-    /// the fallback's query and those reads: it grows with the distinct rows
-    /// linked, not with the number of hits a file has.
+    /// are then read by key. This counter covers the fallback's query and
+    /// those reads: at least one read for each edge query that finds linked
+    /// rows not loaded yet, at most `KEY_READ_BATCH` ids in each. It does not
+    /// grow with the number of hits a file has.
     census_reads: Arc<std::sync::atomic::AtomicU64>,
     /// The most recent open-time row-identity audit (#409). `None` until the
     /// first successful `init` runs it.
@@ -692,6 +693,7 @@ use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
+use self::search::rows_by_id_counting;
 use self::search::rows_where;
 use self::search::search_inner;
 #[cfg(test)]

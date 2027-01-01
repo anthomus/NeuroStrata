@@ -29,6 +29,8 @@ use super::reserve_normative_and_expansion_slots;
 use super::reserve_normative_slots;
 use super::row_flag_true;
 use super::split_scoped_id;
+#[cfg(test)]
+use crate::store::ladybug::fault_injection;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
@@ -231,11 +233,22 @@ pub(super) fn rows_by_id<'a>(
     namespace: Option<&str>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<HashMap<String, MemoryPayload>> {
+    rows_by_id_counting(conn, namespace, ids, &mut 0)
+}
+
+/// [`rows_by_id`], adding one to `queries` for each statement it runs.
+pub(super) fn rows_by_id_counting<'a>(
+    conn: &Connection,
+    namespace: Option<&str>,
+    ids: impl IntoIterator<Item = &'a str>,
+    queries: &mut usize,
+) -> Result<HashMap<String, MemoryPayload>> {
     let in_namespace = namespace.map_or(String::new(), |namespace| {
         format!(" AND m.namespace = '{}'", escape_ladybug_string(namespace))
     });
     let mut rows = HashMap::new();
     for id_list in key_read_batches(ids) {
+        *queries += 1;
         for row in conn.query(&format!(
             "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
         ))? {
@@ -290,7 +303,8 @@ pub(super) type RowIter<'a> =
 /// the condition leaves out. So the scan returns ids only and the rows are read
 /// by key. When more than `by_key` match, that is slower than a second scan,
 /// for whole rows, which is then used instead. No write
-/// can come between the two reads: the turn keeps writers out.
+/// can come between the two reads: the turn keeps writers out, so a scanned id
+/// the read by key does not return is an error, not a row to leave out.
 pub(super) fn rows_where<'a>(
     conn: &'a Connection,
     condition: &str,
@@ -307,8 +321,18 @@ pub(super) fn rows_where<'a>(
         }
         if keys.len() <= by_key {
             let mut found = rows_by_id(conn, None, keys.iter().map(|(id, _)| id.as_str()))?;
-            return Ok(Box::new(keys.into_iter().filter_map(
-                move |(id, namespace)| found.remove(&id).map(|row| Ok((id, namespace, row))),
+            if fault_injected!(KeyedRowMissing)
+                && let Some((id, _)) = keys.first()
+            {
+                found.remove(id);
+            }
+            return Ok(Box::new(keys.into_iter().map(
+                move |(id, namespace)| match found.remove(&id) {
+                    Some(row) => Ok((id, namespace, row)),
+                    None => Err(anyhow::anyhow!(
+                        "the row '{id}' matched, but no row has that id"
+                    )),
+                },
             )));
         }
     }

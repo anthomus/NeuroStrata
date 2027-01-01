@@ -41,6 +41,8 @@ use super::rows_where;
 use super::strip_vault_provenance;
 use super::table_exists_checked;
 use super::validate_managed_payload;
+#[cfg(test)]
+use crate::store::ladybug::fault_injection;
 
 /// One row address as the caller spelled it and the exact spelling its owning
 /// namespace gives it. The action transaction resolves which spelling names a
@@ -75,6 +77,9 @@ impl LadybugStore {
                     chrono::Utc::now().timestamp(),
                 )?
                 .map(|(id, payload)| (id, payload.metadata));
+                if fault_injected!(OntologyRowsRead) {
+                    anyhow::bail!("reading the ontology rows failed (injected)");
+                }
 
                 // Most projects hold few such rows or none, and the engine
                 // reads every returned column for the whole scan: ids first.
