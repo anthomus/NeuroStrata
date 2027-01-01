@@ -14217,10 +14217,20 @@ async fn handle_supersede_memory_result(
         .await
     };
 
-    let mut report = format!(
+    // The governs, related_to, contained_by and source fields carried over
+    // come first: a one-line correction that keeps stale file links otherwise
+    // reads as complete.
+    let mut report = String::new();
+    if !carried.is_empty() {
+        report.push_str(&format!(
+            "Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/contained_by/locations/source, or state one Governs line in the prose. ",
+            carried.join(", ")
+        ));
+    }
+    report.push_str(&format!(
         "Superseded {} with {} in namespace {}. The old memory keeps its text and is no longer returned by search; it is still readable by id.",
         id, new_id, namespace
-    );
+    ));
     if claim_inherited {
         report.push_str(&format!(
             " The successor inherits the claim (assignee {}): retiring the old row does not release the work, and the claim still blocks the push gate. To release it, call neurostrata_task_update on {} with status 'open'.",
@@ -14234,12 +14244,6 @@ async fn handle_supersede_memory_result(
         report.push_str(&format!(
             " Deferred {} edge[{}] to '{}' because target was not materialized.",
             edge.rel_type, edge.declaration_index, edge.declared_target
-        ));
-    }
-    if !carried.is_empty() {
-        report.push_str(&format!(
-            " Carried over UNCHANGED from the old memory: {} -- to replace them pass governs/related_to/contained_by/locations/source, or state one Governs line in the prose.",
-            carried.join(", ")
         ));
     }
     // The why and the where-from, named whether they were written or not: a
@@ -25829,7 +25833,11 @@ mod tests {
             quiet_bus(),
         )
         .await;
-        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        assert!(
+            reply.starts_with("Carried over UNCHANGED from the old memory: governs"),
+            "got {}",
+            reply
+        );
         let new_id = new_id_from(&reply);
 
         let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
@@ -29726,6 +29734,55 @@ mod tests {
 
     // ── Task 3c: optimistic guard aborts on concurrent change ──────────
 
+    /// A one-line correction that passes no anchors keeps the old file links,
+    /// and the reply says so before anything else, where an agent reads it.
+    #[tokio::test]
+    async fn one_line_supersede_names_the_carried_links_first() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut old = payload("rule about the old file");
+        old.metadata = serde_json::json!({ "governs": ["old/file.rs"] });
+        let v = StubEmbedder.embed("rule about the old file").await.unwrap();
+        store.upsert("probe", &id, v, old).await.unwrap();
+
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": id,
+                "namespace": "probe",
+                "content": "rule reworded in one line",
+                "reason": "wording"
+            }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.starts_with("Carried over UNCHANGED from the old memory: governs"),
+            "{reply}"
+        );
+        assert_eq!(
+            reply.matches("Carried over UNCHANGED").count(),
+            1,
+            "{reply}"
+        );
+        let (_, new_row) = store
+            .get("probe", &new_id_from(&reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new_row.metadata["governs"],
+            serde_json::json!(["old/file.rs"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Guinea-pig BUG-10: a correction must be able to fix a stale structural
     /// pointer. Explicit metadata replaces wholesale; absent metadata is
     /// carried over AND named in the reply -- never silently stale.
@@ -29757,15 +29814,15 @@ mod tests {
             quiet_bus(),
         )
         .await;
-        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        assert!(
+            reply.starts_with("Carried over UNCHANGED from the old memory: related_to"),
+            "the carried pointer must be named first: {}",
+            reply
+        );
+        assert!(reply.contains(" Superseded "), "got {}", reply);
         assert!(
             reply.contains("Replaced metadata: governs"),
             "got {}",
-            reply
-        );
-        assert!(
-            reply.contains("Carried over UNCHANGED from the old memory: related_to"),
-            "the carried pointer must be named: {}",
             reply
         );
 
