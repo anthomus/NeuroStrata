@@ -26507,10 +26507,12 @@ mod tests {
 
         let mock = Arc::new(MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
-        assert!(follow_up_taken_ids(&store, "MyProj", 0)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            follow_up_taken_ids(&store, "MyProj", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(mock.list_calls(), 0, "no follow-ups, no listing");
         follow_up_taken_ids(&store, "MyProj", 2).await.unwrap();
         assert_eq!(mock.list_calls(), 1, "follow-ups read the taken ids once");
