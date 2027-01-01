@@ -403,10 +403,13 @@ export const moreChecks = {
     notAgain(s, s, s.old, compactedAt(s), a.startStays ? 1 : 0)
   },
   'full-note-once': (s) => noteCopies(s, s, compactedAt(s), [0, 1]),
+  /** Twice: once in the goal, which is the only copy when Hermes runs the
+   *  child on a delegation backend without our hooks, and once from the
+   *  child's first prompt, since delegate_task names no child session. */
   'subagent-start'(s, a, p) {
     judge(s, s.child.length > 0, 'no subagent asked the model')
     const n = s.model.added(s.child[0], ruleText(p.rule))
-    judge(s, n === 1, `the subagent's first request held the rule ${n} times`)
+    judge(s, n === 2, `the subagent's first request held the rule ${n} times`)
     clean(s)
   },
   'many-session': clean,
