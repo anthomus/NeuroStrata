@@ -13437,7 +13437,8 @@ pub async fn handle_task_complete(
         &mut redactions,
     );
     let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
-    let memory = args.get("memory").cloned();
+    // A client that sends unset optional arguments as null has passed no memory.
+    let memory = args.get("memory").filter(|v| !v.is_null()).cloned();
 
     type FollowUpSpec = (String, Option<String>, String, i64, Vec<String>);
     let mut follow_up_specs: Vec<FollowUpSpec> = Vec::new();
@@ -13590,6 +13591,8 @@ pub async fn handle_task_complete(
     let mut pending_registry: Option<Vec<String>> = None;
     let mut registry_warnings: Vec<String> = Vec::new();
     let mut follow_up_created_ids: Vec<String> = Vec::new();
+    // The linked row's text, so Path 3 does not write it a second time.
+    let mut linked_content: Option<String> = None;
 
     // Path 2: link an existing memory. A passed link or inline memory is
     // recorded even when an extraction already exists (Path 1): the agent
@@ -13639,6 +13642,7 @@ pub async fn handle_task_complete(
                     id
                 ));
             }
+            linked_content = Some(payload.content.clone());
             // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
             let metadata = payload.metadata.as_object();
             if let Some(mesh) = metadata
@@ -13800,8 +13804,30 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Path 3: inline memory extraction.
-    {
+    // Path 3: inline memory extraction. On a task that already has an
+    // extraction, a memory with no text is ignored as before, and a text
+    // already extracted from this task (or just linked) is not written again,
+    // whatever its memory type or anchors.
+    let passed_text = memory
+        .as_ref()
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let already_saved = passed_text.is_some_and(|text| {
+        linked_content.as_deref().map(str::trim) == Some(text)
+            || memories.iter().any(|m| {
+                m.id != id
+                    && m.payload.content.trim() == text
+                    && !gate::is_retired(&m.payload.metadata, now)
+                    && m.payload
+                        .metadata
+                        .get("extracted_from")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(id.as_str())))
+            })
+    });
+    if (!edge || passed_text.is_some()) && !already_saved {
         if let Some(mem) = &memory {
             if !mem.is_object() {
                 return Err(
@@ -40629,6 +40655,119 @@ mod tests {
             .filter(|r| r.payload.content == text)
             .count();
         assert_eq!(copies, 1);
+    }
+
+    async fn complete_json(store: &Arc<dyn VectorStore>, args: Value) -> Result<Value, String> {
+        handle_task_complete(args, emb(), store.clone(), None, quiet_bus())
+            .await
+            .map(|r| serde_json::from_str(&r).expect("json reply"))
+    }
+
+    fn copies_of(rows: &[SearchResult], text: &str) -> usize {
+        rows.iter().filter(|r| r.payload.content == text).count()
+    }
+
+    /// An owner ruling saved as a rule with extracted_from, then passed again
+    /// as the completion's memory (type left to its default), stays one row.
+    #[tokio::test]
+    async fn a_ruling_saved_as_a_rule_is_not_written_again_as_a_fact() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let text = "an owner ruling, saved as a rule";
+        put_decision(
+            &store,
+            "rule",
+            text,
+            json!({ "extracted_from": [id.as_str()] }),
+        )
+        .await;
+        complete_json(
+            &store,
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "memory": { "content": text } }),
+        )
+        .await
+        .expect("completes");
+        let rows = store.list("MyProj", None, None).await.unwrap();
+        assert_eq!(copies_of(&rows, text), 1);
+    }
+
+    /// With an extraction in place, a null memory or one with blank text
+    /// completes as it did before: there is nothing to keep.
+    #[tokio::test]
+    async fn a_null_or_blank_memory_still_completes_a_task_with_an_extraction() {
+        for memory in [Value::Null, json!({ "content": "  " })] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim(&store, &id).await;
+            put_decision(
+                &store,
+                "rule",
+                "a ruling",
+                json!({ "extracted_from": [id.as_str()] }),
+            )
+            .await;
+            let parsed = complete_json(
+                &store,
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "memory": memory }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{memory}: {e}"));
+            assert_eq!(parsed["task"]["status"], json!("done"), "{memory}");
+        }
+    }
+
+    /// Both arguments together: a distinct lesson and a link are both
+    /// recorded; the linked row's own text is not written a second time.
+    #[tokio::test]
+    async fn a_link_and_a_memory_passed_together_are_both_kept_once() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let linked = put_decision(&store, "fact", "a lesson saved on its own", json!({})).await;
+        let parsed = complete_json(
+            &store,
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "link_memory_id": linked,
+                    "memory": { "content": "a different lesson from the completion" } }),
+        )
+        .await
+        .expect("completes");
+        let rows = store.list("MyProj", None, None).await.unwrap();
+        let lesson = rows
+            .iter()
+            .find(|r| r.payload.content == "a different lesson from the completion")
+            .expect("the passed lesson was written");
+        let extracted = parsed["extracted_memory_ids"].as_array().unwrap();
+        assert!(
+            extracted
+                .iter()
+                .any(|v| v.as_str() == Some(lesson.id.as_str())),
+            "{parsed}"
+        );
+        assert!(
+            extracted
+                .iter()
+                .any(|v| v.as_str() == Some(linked.as_str())),
+            "{parsed}"
+        );
+
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let text = "a lesson saved on its own";
+        let linked = put_decision(&store, "fact", text, json!({})).await;
+        complete_json(
+            &store,
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "link_memory_id": linked, "memory": { "content": text } }),
+        )
+        .await
+        .expect("completes");
+        let rows = store.list("MyProj", None, None).await.unwrap();
+        assert_eq!(copies_of(&rows, text), 1);
     }
 
     #[tokio::test]
