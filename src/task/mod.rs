@@ -33520,6 +33520,13 @@ mod tests {
             );
         }
 
+        // A done row that keeps a fresh claim object names no holder.
+        let done = create_task(&store, "MyProj", "done work", 2).await;
+        claim(done.clone()).await;
+        edit_task(&store, &done, |t| t["status"] = json!("done")).await;
+        let reply = note_by(done.clone(), "ses_b").await;
+        assert!(reply.get("held_by_another_session").is_none(), "{reply}");
+
         // A session that claims a fresh legacy row through task_update is not
         // told about the holder it replaced (the legacy filter covers it).
         let taken = create_task(&store, "MyProj", "legacy taken", 2).await;
