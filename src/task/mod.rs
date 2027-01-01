@@ -11785,6 +11785,20 @@ pub async fn handle_task_update(
         .task_field("history")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
+    // Whether a claim was live before this call: the save below renews
+    // `updated_at`, which is all a legacy claim's liveness reads.
+    let claim_live_before = {
+        let row = task.payload.metadata.get("task");
+        let now = chrono::Utc::now().timestamp();
+        matches!(
+            claim::liveness(
+                row.and_then(claim::read_claim).as_ref(),
+                claim::updated_at_of(row, now),
+                now
+            ),
+            KernelClaimState::Live
+        )
+    };
     // Before an unclaim drops the worktree mark the claim recorded.
     let session_roots = session_file_roots_for(&args, &task);
 
@@ -12375,17 +12389,9 @@ pub async fn handle_task_update(
     // A note from a session that does not hold the task is allowed; the
     // caller learns here that another session's live claim holds it. A done
     // row's kept holder, an ended claim and a stale one do not count.
-    let row = task.payload.metadata.get("task");
-    let now = chrono::Utc::now().timestamp();
-    let held_live = !claim::is_unheld(row)
-        && matches!(
-            claim::liveness(
-                row.and_then(claim::read_claim).as_ref(),
-                claim::updated_at_of(row, now),
-                now
-            ),
-            KernelClaimState::Live
-        );
+    let held_live = claim_live_before
+        && task.status() != Status::Done
+        && !claim::is_unheld(task.payload.metadata.get("task"));
     if held_live && effective_session.is_some() && !caller_matches_holder {
         reply.insert(
             "held_by_another_session".to_string(),
@@ -23513,7 +23519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_update_plain_note_has_null_ruling_nudge() {
+    async fn task_update_plain_note_leaves_out_ruling_nudge() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
@@ -23548,10 +23554,10 @@ mod tests {
         assert!(parsed.get("graph_lookup_nudge").is_none(), "{reply}");
     }
 
-    /// The update reply carries what the caller did not send: the id, title
-    /// and status, the transition, the stored values of the fields it set,
-    /// and a proof of the note. It leaves out the task summary (description,
-    /// stamps, scope), which the caller has from the create or claim.
+    /// The update reply leaves out the task summary and the full note: it
+    /// carries the id, title and status, the transition, the stored values of
+    /// the fields it set, and a proof of the note. The caller usually has the
+    /// summary from the create or claim; otherwise task_get returns it.
     #[tokio::test]
     async fn task_update_reply_keeps_only_what_the_caller_did_not_send() {
         let store = store_with_namespace("MyProj").await;
@@ -33309,8 +33315,8 @@ mod tests {
         )
         .await;
         assert_eq!(
-            unparented["changed"]["parent_id"],
-            Value::Null,
+            unparented["changed"].get("parent_id"),
+            Some(&Value::Null),
             "{unparented}"
         );
     }
@@ -33395,6 +33401,24 @@ mod tests {
         .await;
         let reply = note_by(released.clone(), "ses_b").await;
         assert!(reply.get("held_by_another_session").is_none(), "{reply}");
+
+        // A legacy row (holder fields, no claim object) last updated long
+        // ago: this note renews its updated_at, but it was stale before.
+        for status in ["in_progress", "done"] {
+            let legacy = create_task(&store, "MyProj", &format!("legacy {status}"), 2).await;
+            edit_task(&store, &legacy, |t| {
+                t["status"] = json!(status);
+                t["session_id"] = json!("ses_a");
+                t["assignee"] = json!("agent-a");
+                t["updated_at"] = json!("2020-01-01T00:00:00Z");
+            })
+            .await;
+            let reply = note_by(legacy.clone(), "ses_b").await;
+            assert!(
+                reply.get("held_by_another_session").is_none(),
+                "{status}: {reply}"
+            );
+        }
     }
 
     /// A note from a session that does not hold the task is saved, and the
