@@ -29975,8 +29975,10 @@ mod tests {
         assert!(claim::TAKEOVER_NEEDS_AUTHORITY.contains("goes stale"));
         // Rule 21abb9a1: the details live in the API doc; the shared sentence
         // points there and restates none of them.
-        assert!(claim::TAKEOVER_NEEDS_AUTHORITY
-            .contains("see NeuroStrata's docs/features-api/mcp-and-http-api.md"));
+        assert!(
+            claim::TAKEOVER_NEEDS_AUTHORITY
+                .contains("see NeuroStrata's docs/features-api/mcp-and-http-api.md")
+        );
         for detail in [
             "in-progress task",
             "a blocked task",
