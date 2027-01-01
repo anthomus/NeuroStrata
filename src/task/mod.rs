@@ -13708,7 +13708,10 @@ pub async fn handle_task_complete(
             // Capture the original payload before mutation so RowFingerprint CAS
             // can detect any concurrent modification when no timestamp is available.
             let original_linked_payload = payload.clone();
-            if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
+            // A row that already names the task needs no write: linking it
+            // again must not clone it for a viewer.
+            let already_linked = arr.iter().any(|v| v.as_str() == Some(id.as_str()));
+            if !already_linked {
                 arr.push(json!(id.as_str()));
             }
             // Linking is read-scoped (#839), but an access-listed row is only
@@ -13718,7 +13721,9 @@ pub async fn handle_task_complete(
             // extraction link. Legacy rows without an access list stay in place.
             let viewer_only = crate::rebac::has_access_list(&payload.metadata)
                 && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
-            if viewer_only {
+            if already_linked {
+                edge = true;
+            } else if viewer_only {
                 let fresh_id = uuid::Uuid::new_v4().to_string();
                 let mut fresh = payload;
                 fresh
@@ -40648,6 +40653,39 @@ mod tests {
 
     fn copies_of(rows: &[SearchResult], text: &str) -> usize {
         rows.iter().filter(|r| r.payload.content == text).count()
+    }
+
+    /// A viewer linking a restricted row that already names the task writes
+    /// nothing: no clone of the row.
+    #[tokio::test]
+    async fn a_viewer_relinking_a_row_that_names_the_task_writes_no_copy() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let text = "the restricted lesson, already linked";
+        let restricted = put_decision(
+            &store,
+            "fact",
+            text,
+            json!({ "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }],
+                    "extracted_from": [id.as_str()] }),
+        )
+        .await;
+        crate::server::with_authenticated_principal(
+            "viewer-user",
+            handle_task_complete(
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "link_memory_id": restricted }),
+                Arc::new(FailEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await
+        .expect("completes");
+        let rows = store.list("MyProj", None, None).await.unwrap();
+        assert_eq!(copies_of(&rows, text), 1);
     }
 
     /// With an extraction in place, a null memory or one with blank text
