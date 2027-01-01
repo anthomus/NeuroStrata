@@ -12319,48 +12319,95 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    // Byte-compat: both legacy keys stay on the wire. The nudge is retired
-    // (always null) because a legacy `queries[]` stamp can no longer certify
-    // graph lookup; receipt-based advisories supersede it in `task_validate`.
-    let graph_queries_count = task
-        .payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("graph_queries_count"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    // Only the entry this call wrote comes back (null when it wrote none,
-    // e.g. a priority change); task_list include_history returns the rest.
     let appended = task
         .task_field("history")
         .and_then(Value::as_array)
         .filter(|h| h.len() > history_before)
         .and_then(|h| h.last())
         .cloned();
-    // task_update cannot change the description itself, and the caller
-    // almost always has it already (from the create or claim; task_get
-    // otherwise), so the echo leaves it out: on the worked example it was
-    // about half of the reply's size. A save can still redact a legacy
-    // stored description, so the omitted echo is not a promise the stored
-    // value is unchanged.
-    let mut summary = task_summary(&id, &task.payload, false);
-    if let Some(obj) = summary.as_object_mut() {
-        obj.remove("description");
+    let summary = task_summary(&id, &task.payload, false);
+    let mut reply = Map::new();
+    reply.insert("id".to_string(), json!(id));
+    reply.insert("title".to_string(), summary["title"].clone());
+    reply.insert("status".to_string(), json!(task.status().as_str()));
+    if let Some(t) = transition {
+        reply.insert("transition".to_string(), t);
     }
-    encode(&json!({
-        "id": id,
-        "namespace": namespace,
-        "status": task.status().as_str(),
-        "transition": transition,
-        "renamed": rename_note,
-        "appended": appended,
-        "task": summary,
-        "graph_queries_count": graph_queries_count,
-        "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
-        "redactions": redactions_json(&redactions),
-    }))
+    if let Some(r) = rename_note {
+        reply.insert("renamed".to_string(), json!(r));
+    }
+    if note.is_some() {
+        if let Some(saved) = appended
+            .as_ref()
+            .and_then(|entry| note_saved(entry, !redactions.is_empty()))
+        {
+            reply.insert("note_saved".to_string(), saved);
+        }
+    }
+    let mut changed = Map::new();
+    if priority.is_some() {
+        changed.insert("priority".to_string(), summary["priority"].clone());
+    }
+    if assignee.is_some() {
+        changed.insert("assignee".to_string(), summary["assignee"].clone());
+    }
+    if !add_labels.is_empty() || !remove_labels.is_empty() {
+        changed.insert("labels".to_string(), summary["labels"].clone());
+    }
+    if has_blocked_by {
+        changed.insert("blocked_by".to_string(), summary["blocked_by"].clone());
+    }
+    if let Some((_, new_parent, _)) = &parent_plan {
+        changed.insert("parent_id".to_string(), json!(new_parent));
+    }
+    if !changed.is_empty() {
+        reply.insert("changed".to_string(), Value::Object(changed));
+    }
+    // A note from a session that does not hold the task is allowed; the
+    // caller learns here that someone else is working on it.
+    let holder = task.claim_fields();
+    if let Some(holder_session) = holder.session_id {
+        if arg_str(&args, "session_id") != Some(holder_session) {
+            reply.insert(
+                "held_by_another_session".to_string(),
+                json!({ "assignee": holder.assignee }),
+            );
+        }
+    }
+    let nudge = ruling_nudge(&id, note.as_deref());
+    if !nudge.is_null() {
+        reply.insert("ruling_nudge".to_string(), nudge);
+    }
+    if !redactions.is_empty() {
+        reply.insert("redactions".to_string(), redactions_json(&redactions));
+    }
+    encode(&Value::Object(reply))
 }
+
+/// The proof that a note was saved, in place of the note itself: the caller
+/// wrote it and has it. When the save redacted a secret the stored note comes
+/// back whole, because `redactions` names only the category and the caller
+/// must see what was removed.
+fn note_saved(entry: &Value, redacted: bool) -> Option<Value> {
+    let stored = entry.get("note").and_then(Value::as_str)?;
+    let mut saved = json!({
+        "at": entry.get("at").cloned().unwrap_or(Value::Null),
+        "chars": stored.chars().count(),
+    });
+    if redacted {
+        saved["note"] = json!(stored);
+    } else {
+        saved["head"] = json!(stored
+            .chars()
+            .take(NOTE_SAVED_HEAD_CHARS)
+            .collect::<String>());
+    }
+    Some(saved)
+}
+
+/// How much of a saved note the task_update reply shows: enough to see which
+/// note was saved.
+const NOTE_SAVED_HEAD_CHARS: usize = 80;
 
 // ── tool: neurostrata_task_list ────────────────────────────────────────────
 
@@ -20652,7 +20699,7 @@ mod tests {
     fn reply_title(reply: &str) -> String {
         let parsed: Value = serde_json::from_str(reply)
             .unwrap_or_else(|e| panic!("json reply: {} -- {}", reply, e));
-        parsed["task"]["title"].as_str().expect("title").to_string()
+        parsed["title"].as_str().expect("title").to_string()
     }
 
     /// Review fix round 2: one graph-tool dispatch must not double-count the
@@ -23457,11 +23504,11 @@ mod tests {
         assert_eq!(parsed.get("ruling_nudge"), Some(&Value::Null));
     }
 
-    /// R7 fix round 1: the count-based nudge is retired but its two wire
-    /// fields stay present, so existing `task_update` consumers keep parsing
-    /// the same shape. The nudge itself is null, never a manufactured warning.
+    /// The retired count-based nudge and its count are not sent: no plugin or
+    /// hook reads either from a task_update reply, and the nudge was always
+    /// null.
     #[tokio::test]
-    async fn task_update_keeps_legacy_graph_fields_byte_compatible() {
+    async fn task_update_leaves_out_the_retired_graph_fields() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
@@ -23473,15 +23520,16 @@ mod tests {
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
-        assert_eq!(parsed.get("graph_queries_count"), Some(&json!(0)));
-        assert_eq!(parsed.get("graph_lookup_nudge"), Some(&Value::Null));
+        assert!(parsed.get("graph_queries_count").is_none(), "{reply}");
+        assert!(parsed.get("graph_lookup_nudge").is_none(), "{reply}");
     }
 
-    /// The update reply's task leaves out the description (the caller almost
-    /// always has it, and an update cannot change it) and keeps every other
-    /// summary field; a rename and a note-only update keep that shape.
+    /// The update reply carries what the caller did not send: the id, title
+    /// and status, the transition, the stored values of the fields it set,
+    /// and a proof of the note. It leaves out the task summary (description,
+    /// stamps, scope), which the caller has from the create or claim.
     #[tokio::test]
-    async fn task_update_reply_leaves_out_the_description() {
+    async fn task_update_reply_keeps_only_what_the_caller_did_not_send() {
         let store = store_with_namespace("MyProj").await;
         let reply = handle_task_create(
             json!({
@@ -23511,45 +23559,35 @@ mod tests {
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect(&reply);
-        let task = parsed["task"].as_object().expect("task object");
-        assert!(!task.contains_key("description"), "{reply}");
-        assert!(!reply.contains("a long description"), "{reply}");
-        // Every other summary field is pinned by name: dropping or renaming
-        // any one of them (notably `updated_at`, rewritten on every update)
-        // fails here instead of slipping through unasserted.
+        let actual: std::collections::BTreeSet<&str> = parsed
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
         let expected: std::collections::BTreeSet<&str> = [
             "id",
             "title",
             "status",
-            "priority",
-            "task_type",
-            "assignee",
-            "session_id",
-            "session_token",
-            "branch",
-            "worktree",
-            "labels",
-            "blocked_by",
-            "resolution",
-            "close_reason",
-            "created_at",
-            "updated_at",
-            "history_count",
+            "transition",
+            "note_saved",
+            "changed",
         ]
         .into_iter()
         .collect();
-        let actual: std::collections::BTreeSet<&str> = task.keys().map(String::as_str).collect();
         assert_eq!(actual, expected, "{reply}");
-        assert_eq!(task["id"], json!(id));
-        assert_eq!(task["title"], "the work");
-        assert_eq!(task["status"], "in_progress");
-        assert_eq!(task["labels"], json!(["burn"]));
-        assert_eq!(task["priority"], json!(1));
-        assert!(task.contains_key("blocked_by"), "{reply}");
-        assert_eq!(task["assignee"], "agent");
-        assert!(task.contains_key("history_count"), "{reply}");
+        assert!(!reply.contains("a long description"), "{reply}");
+        assert_eq!(parsed["id"], json!(id));
+        assert_eq!(parsed["title"], "the work");
+        assert_eq!(parsed["status"], "in_progress");
+        assert_eq!(
+            parsed["transition"],
+            json!({ "from": "open", "to": "in_progress" })
+        );
+        assert_eq!(parsed["changed"], json!({ "assignee": "agent" }), "{reply}");
+        assert_eq!(parsed["note_saved"]["head"], "started");
 
-        // The rename shape: title refreshed, description still absent, same id.
+        // The rename shape: the new title and what it replaced.
         let reply = handle_task_update(
             json!({
                 "namespace": "MyProj",
@@ -23562,16 +23600,14 @@ mod tests {
         )
         .await;
         let renamed: Value = serde_json::from_str(&reply).expect(&reply);
-        let renamed_task = renamed["task"].as_object().expect("task object");
-        assert!(!renamed_task.contains_key("description"), "{reply}");
-        assert_eq!(renamed_task["title"], "renamed work");
-        assert_eq!(renamed_task["id"], json!(id));
-        let history_after_rename = renamed_task["history_count"]
-            .as_u64()
-            .expect("history_count");
+        assert_eq!(renamed["title"], "renamed work", "{reply}");
+        assert_eq!(
+            renamed["renamed"], "renamed: 'the work' -> 'renamed work'",
+            "{reply}"
+        );
+        assert!(renamed.get("task").is_none(), "{reply}");
 
-        // The note-only shape: title kept, description still absent, one more
-        // history entry.
+        // The note-only shape: title kept, the note proved.
         let reply = handle_task_update(
             json!({
                 "namespace": "MyProj",
@@ -23584,14 +23620,18 @@ mod tests {
         )
         .await;
         let noted: Value = serde_json::from_str(&reply).expect(&reply);
-        let noted_task = noted["task"].as_object().expect("task object");
-        assert!(!noted_task.contains_key("description"), "{reply}");
-        assert_eq!(noted_task["title"], "renamed work");
-        assert_eq!(
-            noted_task["history_count"].as_u64().expect("history_count"),
-            history_after_rename + 1,
-            "{reply}"
-        );
+        let actual: std::collections::BTreeSet<&str> = noted
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = ["id", "title", "status", "note_saved"]
+            .into_iter()
+            .collect();
+        assert_eq!(actual, expected, "{reply}");
+        assert_eq!(noted["title"], "renamed work");
+        assert_eq!(noted["note_saved"]["chars"], json!(13));
     }
 
     #[tokio::test]
@@ -23685,9 +23725,9 @@ mod tests {
             "Fix LadybugDB parallel-test mmap flake (smaller test buffer pool)"
         );
         assert_eq!(
-            parsed["task"]["title"],
+            parsed["title"],
             json!("Fix LadybugDB parallel-test mmap flake (smaller test buffer pool)"),
-            "the summary carries the new wording"
+            "the reply carries the new wording"
         );
 
         // The scrub is recoverable: history names both wordings.
@@ -26131,7 +26171,10 @@ mod tests {
         )
         .await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
-        assert_eq!(parsed["redactions"], json!([]));
+        assert!(
+            parsed.get("redactions").is_none(),
+            "a clean note has none: {reply}"
+        );
         assert!(history().await.contains("Handoff: run the suite"));
     }
 
@@ -32943,9 +32986,12 @@ mod tests {
         let update: Value = serde_json::from_str(&text).unwrap();
         let history = stored_history(store.clone(), id.clone()).await;
         assert_eq!(history.as_array().unwrap().len(), 46, "claim + 45 notes");
-        assert!(update["task"].get("history").is_none(), "{text}");
-        assert_eq!(update["task"]["history_count"], json!(46));
-        assert_eq!(update["appended"], history[45]);
+        assert!(update.get("task").is_none(), "{text}");
+        assert_eq!(update["note_saved"]["at"], history[45]["at"], "{text}");
+        assert_eq!(
+            update["note_saved"]["chars"],
+            json!(format!("44: {note}").chars().count())
+        );
         let update_sizes = (text.len(), size_with_history(&update, &history));
 
         // A repeat claim by the holder: the count.
@@ -33046,7 +33092,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_update_returns_the_history_entry_it_wrote() {
+    async fn task_update_proves_the_note_it_saved_without_sending_it_back() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         handle_task_claim(
@@ -33063,34 +33109,137 @@ mod tests {
             }
         };
 
+        let long = format!("3 of 5: parser done. {}", "The writer is next. ".repeat(20));
         let noted =
-            update(json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "note": "3 of 5: parser done" })).await;
+            update(json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "note": long }))
+                .await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let history = payload.metadata["task"]["history"].as_array().unwrap();
-        assert_eq!(noted["appended"], history[1], "the stored entry: {noted}");
-        assert_eq!(noted["appended"]["note"], json!("3 of 5: parser done"));
-        assert_eq!(noted["task"]["history_count"], json!(2));
+        assert_eq!(history[1]["note"], json!(long), "the whole note is stored");
+        assert_eq!(noted["note_saved"]["at"], history[1]["at"], "{noted}");
+        assert_eq!(
+            noted["note_saved"]["chars"],
+            json!(long.chars().count()),
+            "{noted}"
+        );
+        assert_eq!(
+            noted["note_saved"]["head"],
+            json!(long.chars().take(80).collect::<String>()),
+            "{noted}"
+        );
+        assert!(noted["note_saved"].get("note").is_none(), "{noted}");
+        assert!(
+            !noted.to_string().contains(
+                "The writer is next. The writer is next. The writer is next. The writer is next."
+            ),
+            "{noted}"
+        );
+        assert_eq!(noted["title"], json!("the work"), "{noted}");
+        for gone in [
+            "task",
+            "appended",
+            "namespace",
+            "transition",
+            "renamed",
+            "redactions",
+            "ruling_nudge",
+            "changed",
+            "held_by_another_session",
+        ] {
+            assert!(noted.get(gone).is_none(), "{gone}: {noted}");
+        }
 
-        // A transition writes one entry too.
+        // A transition says what changed; its note is proved the same way.
         let blocked = update(json!({
             "namespace": "MyProj", "id": id, "session_id": "ses_a", "status": "blocked", "note": "waiting on review"
         }))
         .await;
-        assert_eq!(blocked["appended"]["from"], json!("in_progress"));
-        assert_eq!(blocked["appended"]["to"], json!("blocked"));
-        assert_eq!(blocked["appended"]["note"], json!("waiting on review"));
-        assert_eq!(blocked["task"]["history_count"], json!(3));
+        assert_eq!(
+            blocked["transition"],
+            json!({ "from": "in_progress", "to": "blocked" })
+        );
+        assert_eq!(blocked["note_saved"]["head"], json!("waiting on review"));
+        assert_eq!(blocked["status"], json!("blocked"));
 
-        // A change that writes no history entry says so.
+        // A field change returns the stored value, not a proof of a note.
         let reprioritized = update(
-            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "priority": 0 }),
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "priority": 0, "add_labels": ["burn"] }),
         )
         .await;
-        assert!(
-            reprioritized.get("appended") == Some(&Value::Null),
+        assert!(reprioritized.get("note_saved").is_none(), "{reprioritized}");
+        assert_eq!(
+            reprioritized["changed"],
+            json!({ "priority": 0, "labels": ["burn"] }),
             "{reprioritized}"
         );
-        assert_eq!(reprioritized["task"]["history_count"], json!(3));
+    }
+
+    /// A note that had a secret removed comes back whole, so the caller sees
+    /// what was stored; `redactions` alone names only the category.
+    #[tokio::test]
+    async fn task_update_returns_a_redacted_note_whole() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456".to_string();
+        let note = format!("{} token {secret} then more text", "context ".repeat(12));
+        let text = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text} -- {e}"));
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let stored = payload.metadata["task"]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["note"]
+            .clone();
+        assert!(!stored.as_str().unwrap().contains(&secret), "{stored}");
+        assert_eq!(reply["note_saved"]["note"], stored, "{text}");
+        assert!(reply["note_saved"].get("head").is_none(), "{text}");
+        assert!(
+            reply["redactions"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty()),
+            "{text}"
+        );
+    }
+
+    /// A note from a session that does not hold the task is saved, and the
+    /// reply says another session holds it.
+    #[tokio::test]
+    async fn task_update_names_the_holder_when_another_session_holds_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        let text = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_b", "note": "seen from b" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text} -- {e}"));
+        assert_eq!(
+            reply["held_by_another_session"],
+            json!({ "assignee": "agent-a" }),
+            "{text}"
+        );
+        assert_eq!(reply["note_saved"]["head"], json!("seen from b"), "{text}");
+
+        let own = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "note": "mine" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let own: Value = serde_json::from_str(&own).unwrap();
+        assert!(own.get("held_by_another_session").is_none(), "{own}");
     }
 
     /// A takeover clears the old holder's session file, so a session started
