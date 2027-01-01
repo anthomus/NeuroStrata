@@ -11792,7 +11792,9 @@ pub async fn handle_task_update(
         let row = task.payload.metadata.get("task");
         let view = claim::view_of(row, chrono::Utc::now().timestamp());
         row.and_then(claim::read_claim)
-            .filter(|_| view["live"] == json!(true))
+            // A legacy claim (no claim object) is judged only by the task's
+            // last update; it is not named.
+            .filter(|c| !c.legacy && view["live"] == json!(true))
             .map(|c| {
                 (
                     c.holder.session_id.trim().to_string(),
@@ -12402,6 +12404,7 @@ pub async fn handle_task_update(
         if claim::is_session(Some(holder_session))
             && claim::is_session(caller)
             && caller != Some(holder_session.as_str())
+            && !caller_matches_holder
             && task.status() != Status::Done
             && !claim::is_unheld(task.payload.metadata.get("task"))
         {
@@ -33488,15 +33491,19 @@ mod tests {
         let reply = note_by(released.clone(), "ses_b").await;
         assert!(reply.get("held_by_another_session").is_none(), "{reply}");
 
-        // A legacy row (holder fields, no claim object) last updated long
-        // ago: this note renews its updated_at, but it was stale before.
-        for status in ["in_progress", "done"] {
+        // A legacy row (holder fields, no claim object), stale or fresh, and
+        // a legacy row this call claims: no holder is named.
+        for (status, updated_at) in [
+            ("in_progress", "2020-01-01T00:00:00Z".to_string()),
+            ("done", "2020-01-01T00:00:00Z".to_string()),
+            ("in_progress", machine::timestamp()),
+        ] {
             let legacy = create_task(&store, "MyProj", &format!("legacy {status}"), 2).await;
             edit_task(&store, &legacy, |t| {
                 t["status"] = json!(status);
                 t["session_id"] = json!("ses_a");
                 t["assignee"] = json!("agent-a");
-                t["updated_at"] = json!("2020-01-01T00:00:00Z");
+                t["updated_at"] = json!(updated_at);
             })
             .await;
             let reply = note_by(legacy.clone(), "ses_b").await;
@@ -33505,6 +33512,26 @@ mod tests {
                 "{status}: {reply}"
             );
         }
+
+        // A session that claims a fresh legacy row through task_update holds
+        // it afterwards and is not told about the holder it replaced.
+        let taken = create_task(&store, "MyProj", "legacy taken", 2).await;
+        edit_task(&store, &taken, |t| {
+            t["status"] = json!("open");
+            t["session_id"] = json!("ses_a");
+            t["assignee"] = json!("agent-a");
+            t["updated_at"] = json!(machine::timestamp());
+        })
+        .await;
+        let text = handle_task_update(
+            json!({ "namespace": "MyProj", "id": taken, "session_id": "ses_b",
+                "assignee": "agent-b", "status": "in_progress", "note": "go" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect(&text);
+        assert!(reply.get("held_by_another_session").is_none(), "{reply}");
     }
 
     /// A note from a session that does not hold the task is saved, and the
