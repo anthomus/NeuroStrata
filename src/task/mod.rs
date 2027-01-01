@@ -11786,14 +11786,16 @@ pub async fn handle_task_update(
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     // Who held a live claim before this call, as task_get's claim view reads
-    // it (a done row, an unreadable status and a legacy row without a claim
-    // object hold none): the save below renews the clocks liveness reads.
+    // it (a done row and an unreadable status hold none), read before the
+    // save renews the clocks liveness reads.
     let holder_before = {
         let row = task.payload.metadata.get("task");
         let view = claim::view_of(row, chrono::Utc::now().timestamp());
         row.and_then(claim::read_claim)
-            // A legacy claim (no claim object) is judged only by the task's
-            // last update; it is not named.
+            // A claim read from the old holder fields (no claim object, an
+            // unreadable one, or one those fields contradict) is judged only
+            // by the task's last update; it is not named, even where task_get
+            // shows it live.
             .filter(|c| !c.legacy && view["live"] == json!(true))
             .map(|c| {
                 (
@@ -12404,6 +12406,7 @@ pub async fn handle_task_update(
         if claim::is_session(Some(holder_session))
             && claim::is_session(caller)
             && caller != Some(holder_session.as_str())
+            // Defense in depth: the caller holds the task after the update.
             && !caller_matches_holder
             && task.status() != Status::Done
             && !claim::is_unheld(task.payload.metadata.get("task"))
@@ -33513,8 +33516,8 @@ mod tests {
             );
         }
 
-        // A session that claims a fresh legacy row through task_update holds
-        // it afterwards and is not told about the holder it replaced.
+        // A session that claims a fresh legacy row through task_update is not
+        // told about the holder it replaced (the legacy filter covers it).
         let taken = create_task(&store, "MyProj", "legacy taken", 2).await;
         edit_task(&store, &taken, |t| {
             t["status"] = json!("open");
