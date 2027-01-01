@@ -35,7 +35,8 @@ function createMockDaemonServer({
   taskListHandler = null,
   conceptualBridges = null,
   goldenRulesPrompt = null,
-  rulesReadFailed = undefined
+  rulesReadFailed = undefined,
+  fileLookupDelayMs = 0
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -117,7 +118,10 @@ function createMockDaemonServer({
                 }
               ]
             })
-            respond({
+            const send = fileLookupDelayMs
+              ? (out) => setTimeout(() => respond(out), fileLookupDelayMs)
+              : respond
+            send({
               content: [
                 {
                   type: 'text',
@@ -238,7 +242,7 @@ function createMockDaemonServer({
                 {
                   type: 'text',
                   text: JSON.stringify({
-                    verdict: { bucket: 'Pass' },
+                    verdict: { bucket: 'SandboxPassHighFidelity' },
                     rule_ids_triggered: []
                   })
                 }

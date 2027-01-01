@@ -447,12 +447,11 @@ struct Inner {
 impl Inner {
     /// See [`DeliveredLedger::settle`].
     fn settle(&mut self, scope: &SessionScope, request: &str) {
-        if let Some(state) = self.scopes.get_mut(scope) {
-            if let Some(record) = state.requests.get_mut(request) {
-                if let Request::Recorded(_, pending) = &mut record.what {
-                    *pending = false;
-                }
-            }
+        if let Some(state) = self.scopes.get_mut(scope)
+            && let Some(record) = state.requests.get_mut(request)
+            && let Request::Recorded(_, pending) = &mut record.what
+        {
+            *pending = false;
         }
     }
 
@@ -650,12 +649,13 @@ impl ReplyCall {
                     .to_string(),
             );
         }
-        if let Some(agent) = args.get("agent_id") {
-            if !agent.is_null() && !agent.is_string() {
-                return Err(
-                    "agent_id must be a string: a subagent's id names its own context".to_string(),
-                );
-            }
+        if let Some(agent) = args.get("agent_id")
+            && !agent.is_null()
+            && !agent.is_string()
+        {
+            return Err(
+                "agent_id must be a string: a subagent's id names its own context".to_string(),
+            );
         }
         if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(None);
@@ -2602,15 +2602,16 @@ mod tests {
         for late_give_back in [true, false] {
             let epoch = l.begin_epoch(&s, EpochStart::Clear);
             let record = |request: &str, pending: bool, key: &String| {
-                assert!(l
-                    .record(
+                assert!(
+                    l.record(
                         &s,
                         Some(epoch),
                         Some(request),
                         pending,
                         std::slice::from_ref(key)
                     )
-                    .is_recorded());
+                    .is_recorded()
+                );
             };
             record("r1", true, &a);
             record("r2", false, &b);
@@ -2647,13 +2648,16 @@ mod tests {
         assert!(open(serde_json::json!({"session_id": "s1", "pending": true})).is_err());
         assert!(open(serde_json::json!({"session_id": "s1", "agent_id": 7})).is_err());
         // Opening it is no lifecycle report: other tools' replies stay untracked.
-        assert!(open(serde_json::json!({"session_id": "s1"}))
-            .unwrap()
-            .is_some());
-        assert!(l
-            .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
-            .unwrap()
-            .is_none());
+        assert!(
+            open(serde_json::json!({"session_id": "s1"}))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            l.open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Settlements come before the open that expires pending requests, so
@@ -2667,9 +2671,10 @@ mod tests {
             l.open_reporting(&args, "ns").unwrap().expect("a scope")
         };
         let rc = open(serde_json::json!([]));
-        assert!(l
-            .record(&s, Some(rc.epoch), Some("r1"), true, &keys("m1#a"))
-            .is_recorded());
+        assert!(
+            l.record(&s, Some(rc.epoch), Some("r1"), true, &keys("m1#a"))
+                .is_recorded()
+        );
         age_request(&l, &s, "r1", SETTLE_AFTER + Duration::from_secs(1));
         open(serde_json::json!(["r1"]));
         assert!(l.is_delivered(&s, "m1#a"));
@@ -2687,14 +2692,16 @@ mod tests {
             assert_eq!(l.epoch(&s), 0, "{ends} ends");
             let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("open");
             assert_eq!((epoch, generation), (1, 0), "{ends} ends");
-            assert!(l
-                .record(&s, Some(epoch), Some("r1"), false, &keys("m1#a"))
-                .is_recorded());
+            assert!(
+                l.record(&s, Some(epoch), Some("r1"), false, &keys("m1#a"))
+                    .is_recorded()
+            );
             assert!(l.suppresses_delivery(&s, "m1#a"), "{ends} ends");
-            assert!(l
-                .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
-                .unwrap()
-                .is_none());
+            assert!(
+                l.open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }

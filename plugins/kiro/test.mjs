@@ -160,7 +160,7 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
       if (rpc?.params?.name === 'neurostrata_guard_validate') {
         return textRpc({
           verdict: {
-            bucket: 'DeterministicAllow',
+            bucket: 'SandboxPassHighFidelity',
             reasons: [],
             constraints: []
           }
@@ -522,7 +522,7 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
         if (rpc?.params?.name === 'neurostrata_guard_validate') {
           return textRpc({
             verdict: {
-              bucket: 'DeterministicAllow',
+              bucket: 'SandboxPassHighFidelity',
               reasons: [],
               constraints: []
             }
@@ -564,7 +564,7 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
         if (rpc?.params?.name === 'neurostrata_guard_validate') {
           return textRpc({
             verdict: {
-              bucket: 'DeterministicAllow',
+              bucket: 'SandboxPassHighFidelity',
               reasons: [],
               constraints: []
             }

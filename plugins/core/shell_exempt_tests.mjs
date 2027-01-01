@@ -105,7 +105,7 @@ function createGuardMockServer() {
               ? JSON.stringify({ tasks: [] })
               : name === 'neurostrata_guard_validate'
                 ? JSON.stringify({
-                    verdict: { bucket: 'Pass' },
+                    verdict: { bucket: 'SandboxPassHighFidelity' },
                     rule_ids_triggered: []
                   })
                 : name === 'neurostrata_memories_for_file'

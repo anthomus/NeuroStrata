@@ -857,6 +857,17 @@ describe('Golden Rules asked from the daemon', () => {
     )
   })
 
+  it('skip keeps within the 1,024 ids the daemon takes, dropping the oldest', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const skip = Array.from({ length: 1500 }, (_, i) => `rule-${i}`)
+        await core.fetchGoldenRules({ ...tracked, skip })
+        assert.deepEqual(calls[0].skip, skip.slice(-1024))
+      }
+    )
+  })
+
   it('max_bytes is kept within 1 to 6,500', async () => {
     await withDaemon(
       () => okReply(),
@@ -969,12 +980,14 @@ describe('Golden Rules asked from the daemon', () => {
   it('ok:false is read_failed', async () => {
     const replies = [
       { ok: false, trigger: 'golden_rules', give_backs_applied: true },
+      // A daemon before 1.20 does not mark the reply as an error.
+      { raw: '{"ok":false,"trigger":"golden_rules"}' },
       { rpcError: { code: -32000, message: 'busy' } }
     ]
     await withDaemon(
       () => replies.shift(),
       async ({ core }) => {
-        for (let i = 0; i < 2; i++)
+        for (let i = 0; i < 3; i++)
           assert.deepEqual(
             await core.fetchGoldenRules(tracked),
             failed('read_failed')
@@ -1053,31 +1066,38 @@ describe('Golden Rules asked from the daemon', () => {
     )
   })
 
-  it('ids leave the queue only on give_backs_applied: true, on an error reply too', async () => {
-    const error = { ok: false, trigger: 'golden_rules' }
-    const replies = [
-      okReply({ give_backs_applied: false }),
-      { ...error, give_backs_applied: false },
-      { ...error, give_backs_applied: true }
+  for (const [daemon, sent] of [
+    ['', (reply) => reply],
+    [
+      ' of a daemon that does not mark it',
+      (reply) => ({ raw: JSON.stringify(reply) })
     ]
-    await withDaemon(
-      () => replies.shift(),
-      async ({ core }) => {
-        const session = { session_id: 's1' }
-        giveBacks.appendBounded(
-          giveBacks.failed(),
-          giveBacks.giveBackKey(NS, session),
-          ['lost']
-        )
-        await core.fetchGoldenRules(tracked)
-        assert.deepEqual(queueOf(session), ['lost'])
-        await core.fetchGoldenRules(tracked)
-        assert.deepEqual(queueOf(session), ['lost'])
-        await core.fetchGoldenRules(tracked)
-        assert.deepEqual(queueOf(session), [])
-      }
-    )
-  })
+  ])
+    it(`ids leave the queue only on give_backs_applied: true, on an error reply${daemon} too`, async () => {
+      const error = { ok: false, trigger: 'golden_rules' }
+      const replies = [
+        okReply({ give_backs_applied: false }),
+        sent({ ...error, give_backs_applied: false }),
+        sent({ ...error, give_backs_applied: true })
+      ]
+      await withDaemon(
+        () => replies.shift(),
+        async ({ core }) => {
+          const session = { session_id: 's1' }
+          giveBacks.appendBounded(
+            giveBacks.failed(),
+            giveBacks.giveBackKey(NS, session),
+            ['lost']
+          )
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), ['lost'])
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), ['lost'])
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), [])
+        }
+      )
+    })
 
   const okRules = (rules, notShown = []) => ({ status: 'ok', rules, notShown })
 

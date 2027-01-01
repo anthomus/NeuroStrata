@@ -1,6 +1,6 @@
 {
   "name": "@neurostrata/nous-hermes-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "NeuroStrata official Nous Hermes plugin shim + Node bridge",
   "type": "module",

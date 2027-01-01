@@ -239,6 +239,16 @@ test("a subagent's own ids keep its rules apart, and goal-reminder gets nothing"
     assert.equal(shows(await hook('PostToolUse')), 0)
   }))
 
+test('a subagent named only by its kind asks no rules under that kind', () =>
+  withHooks(async ({ state, hook }) => {
+    assert.equal(shows(await hook('SessionStart')), 1)
+    const asked = state.calls.length
+    for (const name of ['SubagentStart', 'PostToolUse'])
+      await hook(name, { subagent_id: 'explore' })
+    const agents = state.calls.slice(asked).map((args) => args.agent_id)
+    assert.ok(!agents.includes('explore'), JSON.stringify(agents))
+  }))
+
 test('a corrected rule reaches each of two subagents of one kind', () =>
   withHooks(async ({ state, hook }) => {
     const agents = ['child-2', 'child-3'].map((child_session_id) => ({
