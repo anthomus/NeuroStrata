@@ -197,7 +197,7 @@ async fn the_partly_failed_line_never_pushes_out_a_found_memory() {
     let mut fit = None;
     let (mut low, mut high) = (0usize, SUBAGENT_PROMPT_TARGET_CHARS);
     while low < high {
-        let pad = (low + high + 1) / 2;
+        let pad = (low + high).div_ceil(2);
         let store = temp_store().await;
         store.init("MyProj").await.unwrap();
         for n in 0..11 {
