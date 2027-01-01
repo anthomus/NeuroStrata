@@ -1806,6 +1806,14 @@ mod tests {
         assert_eq!(report.violations.len(), 1);
         assert_eq!(report.violations[0].kind, "in_progress");
         assert_eq!(report.counts.in_progress, 1);
+        // The release advice names the cheap way back (neurostrata-7o0r).
+        assert!(
+            report.violations[0]
+                .detail
+                .contains("include_context: false"),
+            "{}",
+            report.violations[0].detail
+        );
     }
 
     #[test]

@@ -104,6 +104,8 @@ async fn a_non_boolean_include_context_is_refused() {
         reply.starts_with("ERROR: neurostrata_task_claim.include_context must be a boolean"),
         "{reply}"
     );
+    // The value is not echoed back.
+    assert!(!reply.contains("\"no\""), "{reply}");
 }
 
 #[tokio::test]
@@ -147,18 +149,47 @@ async fn task_list_gives_the_block_back_for_a_task_claimed_without_context() {
 async fn a_claim_without_context_is_smaller_by_the_block() {
     let store = store_with_namespace("MyProj").await;
     let id = task_with_context(&store).await;
-    let full = claim(&store, &id, json!({})).await;
+    let raw = |extra: Value| {
+        let store = store.clone();
+        let id = id.clone();
+        async move {
+            let mut args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "s1" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            task_claim_with_delivery(args, store, &DeliveredLedger::default()).await
+        }
+    };
+    let full_text = raw(json!({})).await;
     update(&store, &id, json!({ "status": "open", "note": "pushing" })).await;
-    let lean = claim(&store, &id, json!({ "include_context": false })).await;
+    let lean_text = raw(json!({ "include_context": false })).await;
+    let full: Value = serde_json::from_str(&full_text).unwrap();
     let block = full["subagent_prompt_injection"]
         .as_str()
         .filter(|b| !b.is_empty())
         .expect("a block in the full claim")
         .len();
-    let (full_len, lean_len) = (full.to_string().len(), lean.to_string().len());
+    // The handler's own reply strings, as the caller receives them.
+    let (full_len, lean_len) = (full_text.len(), lean_text.len());
     println!("claim reply bytes: with context {full_len}, without {lean_len}, block {block}");
     assert!(
         lean_len + block <= full_len,
         "{full_len} {lean_len} {block}"
     );
+}
+
+#[tokio::test]
+async fn a_claim_without_context_keeps_the_stored_block() {
+    let store = store_with_namespace("MyProj").await;
+    let id = task_with_context(&store).await;
+    claim(&store, &id, json!({})).await;
+    let stored = |row: Option<(Vec<f32>, MemoryPayload)>| {
+        row.expect("task row").1.metadata["task"]["subagent_prompt_injection"].clone()
+    };
+    let before = stored(store.get("MyProj", &id).await.unwrap());
+    assert!(before.as_str().is_some_and(|b| !b.is_empty()), "{before}");
+    update(&store, &id, json!({ "status": "open", "note": "pushing" })).await;
+    claim(&store, &id, json!({ "include_context": false })).await;
+    let after = stored(store.get("MyProj", &id).await.unwrap());
+    assert_eq!(after, before);
 }

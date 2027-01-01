@@ -10803,9 +10803,9 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     task_claim_with_delivery(args, store, &Default::default()).await
 }
 
-/// Added to the task_update reply that releases the caller's claim: a
-/// session that takes the task back soon still has its context, and
-/// `include_context: false` saves sending it again.
+/// Added to a task_update reply that moves a task from in_progress to open
+/// or blocked, whoever held it; the caller judges whether its context still
+/// has the task's context before claiming with `include_context: false`.
 pub(crate) const RECLAIM_HINT: &str = "To take this task back while this context still has its context, claim it with include_context: false.";
 
 pub async fn task_claim_with_delivery(
@@ -10822,10 +10822,9 @@ pub async fn task_claim_with_delivery(
     let include_context = match args.get("include_context") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
-        Some(other) => {
-            return format!(
-                "ERROR: neurostrata_task_claim.include_context must be a boolean, got {other}"
-            )
+        // The value itself is not echoed: it is unscanned caller input.
+        Some(_) => {
+            return "ERROR: neurostrata_task_claim.include_context must be a boolean".to_string()
         }
     };
     let namespace = match required_str(&args, "namespace") {
@@ -11172,8 +11171,9 @@ pub async fn task_claim_with_delivery(
         (json!({}), String::new())
     };
     {
-        // Without the context the stored block is kept as it was:
-        // task_list include_prompt_injection still gives it back.
+        // Without the context the stored block is not rebuilt: it still
+        // feeds the session file, cleaned below as on every save; task_list
+        // builds a fresh one on request.
         if include_context {
             let (_public_ctx, public_prompt) =
                 build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload)
