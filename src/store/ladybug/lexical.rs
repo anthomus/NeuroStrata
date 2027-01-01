@@ -332,6 +332,10 @@ pub(crate) async fn search_lexical_paged(
     let limit = requested_limit.min(MAX_LEXICAL_SCAN_ROWS);
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
+    #[cfg(test)]
+    store.refuse_part_for_tests("keyword matches")?;
+    #[cfg(test)]
+    store.refuse_part_for_tests("in-house keyword index")?;
     let mut active = store
         .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
         .await?;
@@ -1288,6 +1292,10 @@ impl LadybugStore {
         // ns-748: fail closed on read errors. A swallowed read error used to
         // look like "no pointers" and skipped generation filtering, admitting
         // staged/superseded docs.
+        #[cfg(test)]
+        self.refuse_part_for_tests("keyword matches")?;
+        #[cfg(test)]
+        self.refuse_part_for_tests("disk keyword index")?;
         let active = self
             .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
             .await?;

@@ -393,6 +393,8 @@ impl LadybugStore {
             #[cfg(test)]
             read_attempts: Arc::default(),
             #[cfg(test)]
+            refused_part: Arc::default(),
+            #[cfg(test)]
             test_cleanup_dir: None,
         })
     }

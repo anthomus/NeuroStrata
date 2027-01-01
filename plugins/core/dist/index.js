@@ -5325,6 +5325,24 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
+/**
+ * A line the file-touch reply adds itself, not a memory's text, told by its
+ * start: the missing-links line, or the files-left-out line, which the daemon
+ * may cut short after its count. A memory line that starts the same way is
+ * taken for one.
+ */
+const WS_LINKS_LINE = '[NeuroStrata] Side links are missing because the database was busy. ';
+const WS_LEFT_OUT_COUNT = /^\[NeuroStrata\] \d+/;
+const WS_LEFT_OUT_REST = ' more files not looked up ';
+function wsIsReplyLine(line) {
+    if (line.startsWith(WS_LINKS_LINE))
+        return true;
+    const count = WS_LEFT_OUT_COUNT.exec(line);
+    if (count === null)
+        return false;
+    const rest = line.slice(count[0].length);
+    return rest.startsWith(WS_LEFT_OUT_REST) || WS_LEFT_OUT_REST.startsWith(rest);
+}
 function wsRecallStub(state, block, memoryIds) {
     const normalized = wsNormalizedText(block);
     const ids = wsGoverningIds(memoryIds);
@@ -5382,7 +5400,11 @@ function wsRecallStub(state, block, memoryIds) {
             ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
             stub
         ];
-    return { text: [...pointers, ''].join('\n'), changed: true };
+    // The reply's own lines (side links missing, files left out) are not
+    // memory text: they stay, after the pointers. Any other line goes with its
+    // memory, unless it starts like one of the reply's own lines.
+    const replyLines = ids.length > 0 ? block.split('\n').filter(wsIsReplyLine) : [];
+    return { text: [...pointers, ...replyLines, ''].join('\n'), changed: true };
 }
 function wsHeaderValue(value, maxBytes) {
     const text = typeof value === 'string' ? value : '';
@@ -7957,12 +7979,14 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
  * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
-    const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
+    const [recall, ...replyLines] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
     if (recall)
         await confirmPrefetchDelivery(namespace, [recall]);
     if (recall && opts?.resolved && recall.label !== recall.path)
         opts.resolved.path = recall.label;
-    return recall?.snippets ?? [];
+    // The reply's own line (side links missing, files left out) follows the
+    // file's snippets, so a single-file hook shows it too.
+    return [...(recall?.snippets ?? []), ...replyLines.flatMap((r) => r.snippets)];
 }
 /** The recall block of a file touch: one section per file with snippets. */
 export function formatFileTouchRecallBlocks(recalls) {

@@ -106,6 +106,15 @@ pub struct MockStore {
     /// without consulting rows; `None` computes from rows (the default). Used
     /// to model a stale or unanswerable existence probe deterministically.
     any_metadata_contains_result: Mutex<Option<Option<bool>>>,
+    /// What `search_with_domain` reports as `keyword_busy`.
+    keyword_busy: Mutex<Option<&'static str>>,
+    /// Whether `search_lexical` answers (rows whose content holds the query)
+    /// instead of refusing as unsupported.
+    lexical_matches: Mutex<bool>,
+    /// Whether `search_lexical` is refused as a busy store would refuse it.
+    lexical_busy: Mutex<bool>,
+    /// `search_with_domain` reports its scan cut short.
+    search_incomplete: Mutex<bool>,
     /// The `exclude` list of each `list_excluding_types` call, in order, so a
     /// handler test can check that the type filter went to the store.
     excluding_types_calls: Mutex<Vec<Vec<String>>>,
@@ -138,9 +147,34 @@ impl MockStore {
             snapshot_fails: Mutex::new(false),
             snapshot_failures_remaining: AtomicUsize::new(0),
             any_metadata_contains_result: Mutex::new(None),
+            keyword_busy: Mutex::new(None),
+            lexical_matches: Mutex::new(true),
+            lexical_busy: Mutex::new(false),
+            search_incomplete: Mutex::new(false),
             excluding_types_calls: Mutex::new(Vec::new()),
             excluding_types_fails: Mutex::new(false),
         }
+    }
+
+    /// Make `search_lexical` refuse as a busy store would.
+    pub fn set_lexical_busy(&self, busy: bool) {
+        *self.lexical_busy.lock().expect("mock store lock") = busy;
+    }
+
+    /// Make `search_with_domain` report its scan cut short (incomplete).
+    pub fn set_search_incomplete(&self, incomplete: bool) {
+        *self.search_incomplete.lock().expect("mock store lock") = incomplete;
+    }
+
+    /// Make `search_with_domain` report keyword reads refused as busy.
+    pub fn set_keyword_busy(&self, mode: Option<&'static str>) {
+        *self.keyword_busy.lock().expect("mock store lock") = mode;
+    }
+
+    /// Turn `search_lexical` off (it then fails as unsupported) or back on;
+    /// it is on by default.
+    pub fn serve_lexical(&self, on: bool) {
+        *self.lexical_matches.lock().expect("mock store lock") = on;
     }
 
     /// Pin the generation set `active_generations` reports. This models a
@@ -415,6 +449,15 @@ impl VectorStore for MockStore {
         &self,
         request: crate::traits::LexicalSearchRequest<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        if *self.lexical_busy.lock().expect("mock store lock") {
+            return Err(crate::store::ladybug::StoreBusy::for_tests(
+                "lexical search",
+                false,
+            ));
+        }
+        if !*self.lexical_matches.lock().expect("mock store lock") {
+            anyhow::bail!("lexical-inhouse search is not supported by this store");
+        }
         let words: Vec<String> = request
             .query
             .split_whitespace()
@@ -549,7 +592,8 @@ impl VectorStore for MockStore {
         Ok(DomainSearchOutcome {
             results: chosen_primaries,
             mode,
-            incomplete: false,
+            incomplete: *self.search_incomplete.lock().expect("mock store lock"),
+            keyword_busy: *self.keyword_busy.lock().expect("mock store lock"),
             window_filled: false,
         })
     }

@@ -363,6 +363,13 @@ pub struct DomainSearchOutcome {
     /// before it held a full page of them, or a row the search picked
     /// changed before the reply. Drives the reply's `search_scan` line.
     pub incomplete: bool,
+    /// The store was too busy for the keyword reads, so `results` lack their
+    /// matches: the `neurostrata_search_memory` mode that reads the refused
+    /// index (`lexical` or `lexical-inhouse`), or `lexical+lexical-inhouse`
+    /// when both refused (not a mode: the reply names both). `None` when no keyword read was
+    /// refused as busy or another keyword read still returned matches; other
+    /// read errors are only logged.
+    pub keyword_busy: Option<&'static str>,
     /// Set true when the last scan window came back full, so rows past it
     /// were never read: rows filtered out after the engine's LIMIT (retired,
     /// archived, other classes) may have left a short page that a wider
@@ -1369,6 +1376,7 @@ pub trait VectorStore: Send + Sync + AsAny {
             results,
             mode: DomainMatchMode::Vector,
             incomplete,
+            keyword_busy: None,
             window_filled: filled,
         })
     }

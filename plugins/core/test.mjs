@@ -5363,6 +5363,27 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     }
   })
 
+  it('keeps the reply line, such as missing side links, after the snippets', async () => {
+    const line =
+      '[NeuroStrata] Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for src/a.ts.'
+    const { server } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [
+          { id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }
+        ],
+        side_links_missing: true,
+        overflow: line
+      }
+    })
+    try {
+      const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.deepEqual(out, ['[NeuroStrata rule mem-short] Short rule.', line])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('pointer-only execute.before pairs with execute.after without a second lookup', async () => {
     const handlers = {}
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-pointer-pair-'))
@@ -16845,6 +16866,31 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       )
       assert.ok(!persisted.includes('restricted-body-'))
       assert.ok(!persisted.includes('short restricted body'))
+
+      // The reply's own line, such as missing side links, survives a block
+      // that turns into pointers.
+      const line =
+        '[NeuroStrata] Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for src/c.ts.'
+      const own = '[NeuroStrata] a line of the memory itself'
+      const cut = '[NeuroStrata] 1 more fil'
+      const year = '[NeuroStrata] 2026 migration notes'
+      const withLine = `[NeuroStrata Governing Memories for src/c.ts]\n[NeuroStrata rule mem-rule-1 (valid_from 2026-01-01T00:00:00Z)] short restricted body\n${own}\n${year}\n${line}\n${cut}`
+      pendingRecallBlocks.push(withLine)
+      pendingRecallByCall.set('call:call-line-recall', withLine)
+      const lineEvent = {
+        name: 'read',
+        callID: 'call-line-recall',
+        sessionID: scope.sessionId,
+        args: { path: 'src/c.ts' },
+        result: { content: 'tool output' }
+      }
+      await after(lineEvent)
+      assert.ok(lineEvent.result.content.includes('[GCStub mem:mem-rule-1'))
+      assert.ok(lineEvent.result.content.includes(line))
+      assert.ok(!lineEvent.result.content.includes('short restricted body'))
+      assert.ok(!lineEvent.result.content.includes(own))
+      assert.ok(lineEvent.result.content.includes(cut))
+      assert.ok(!lineEvent.result.content.includes(year))
     } finally {
       pendingRecallBlocks.length = 0
       pendingRecallByCall.clear()

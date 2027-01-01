@@ -34,7 +34,9 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
-use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
+use crate::graph_read::memories_for_file::{
+    not_shown_entry, split_whole_within, split_whole_within_except,
+};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::store::ladybug::{CallerScope, SearchPage, SearchVisibility};
 use crate::task::intake::{
@@ -2192,6 +2194,98 @@ async fn handle_context_plan(
     }
 }
 
+/// What a search reply says when a busy store refused its keyword reads;
+/// `mode` is the search mode that reads the refused index.
+/// `mode` is `lexical+lexical-inhouse` when both indexes refused.
+fn keyword_matches_missing(mode: &str) -> String {
+    let modes: Vec<String> = mode
+        .split('+')
+        .map(|mode| format!("mode \"{mode}\""))
+        .collect();
+    format!(
+        "Keyword matches are missing because the database was busy. To get them, call neurostrata_search_memory with the same query and {}{SAME_LOOKUP_ARGS}, leaving out snapshot and offset.",
+        modes.join(", then again with ")
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn both_refused_indexes_are_named() {
+    assert_eq!(
+        keyword_matches_missing("lexical+lexical-inhouse"),
+        "Keyword matches are missing because the database was busy. To get them, call \
+         neurostrata_search_memory with the same query and mode \"lexical\", then again with \
+         mode \"lexical-inhouse\", with the same arguments as before, leaving out snapshot and offset."
+    );
+}
+
+/// What a file lookup says when a busy store refused its side-link reads.
+/// `tail` ends the sentence: the lookup's own reply asks for its arguments
+/// again; a file touch's caller never made a lookup call, so its line names
+/// the paths and the worktree the touch read ([`touch_links_tail`]).
+fn side_links_missing(paths: &[&str], tail: &str) -> String {
+    format!(
+        "Side links are missing because the database was busy. To get them, call neurostrata_memories_for_file for {}{tail}.",
+        paths.join(", ")
+    )
+}
+
+/// The end of [`side_links_missing`] in a file lookup's own reply.
+const SAME_LOOKUP_ARGS: &str = ", with the same arguments as before";
+
+/// The end of a file touch's missing-links line: the arguments the lookup
+/// needs to read what the touch read, the touch's namespace and, when it
+/// gave one, its `project_root` (which selects that checkout's active
+/// generation; without one both read every published generation). Each is
+/// written as a JSON string, so a quote or line break in it stays inside.
+fn touch_links_tail(namespace: &str, project_root: Option<&str>) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    match project_root {
+        Some(root) => format!(
+            ", with namespace {} and project_root {}",
+            quoted(namespace),
+            quoted(root)
+        ),
+        None => format!(", with namespace {}", quoted(namespace)),
+    }
+}
+
+/// A path as a file-touch line names it: a path with a line break, with
+/// ", " that would read as two paths, or starting with a quote is written
+/// as a JSON string, so the line stays one line and one list and a quoted
+/// path cannot be mistaken for another.
+fn touch_line_path(path: &str) -> String {
+    if path.contains(", ") || path.starts_with('"') || path.chars().any(char::is_control) {
+        serde_json::to_string(path).unwrap_or_default()
+    } else {
+        path.to_string()
+    }
+}
+
+/// [`side_links_missing`] for a file touch, naming the paths that fit in
+/// `max` characters, ended by `tail` ([`touch_links_tail`]). The line itself
+/// always goes out, as pointers do.
+fn touch_links_note(paths: &[&str], max: usize, tail: &str) -> String {
+    let written: Vec<String> = paths.iter().map(|path| touch_line_path(path)).collect();
+    let paths: Vec<&str> = written.iter().map(String::as_str).collect();
+    let note = |shown: &[&str]| {
+        let mut named = shown.to_vec();
+        if shown.len() < paths.len() {
+            named.push(if shown.is_empty() {
+                "each file touched"
+            } else {
+                "each other file touched"
+            });
+        }
+        format!("[NeuroStrata] {}", side_links_missing(&named, tail))
+    };
+    (1..=paths.len())
+        .rev()
+        .map(|n| note(&paths[..n]))
+        .find(|text| text.encode_utf16().count() <= max)
+        .unwrap_or_else(|| note(&[]))
+}
+
 /// The size bound of a file-touch reply when the call gives no `max_bytes`,
 /// in characters as `split_whole_within` counts them. Claude Code replaces a
 /// hook string over 10,000 characters with a 2,000-character preview.
@@ -2478,10 +2572,18 @@ pub(crate) async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
+                if !retrieval.bridges_busy.is_empty() {
+                    entry["side_links_missing"] = serde_json::json!(true);
+                }
                 for hit in &retrieval.hits {
                     // Keyed on the text the agent reads, so a banner added
                     // later (deprecated) sends the memory again.
                     let mut row = presented_memory_value(hit);
+                    // This memory's own side links were refused: sent whole,
+                    // it is what the missing-links line is about.
+                    if retrieval.bridges_busy.contains(&hit.id) {
+                        row["side_links_missing"] = serde_json::json!(true);
+                    }
                     let key =
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
                     if epoch_matches
@@ -2510,6 +2612,7 @@ pub(crate) async fn file_touch_plan(
         .map_or(FILE_TOUCH_MAX_CHARS, |n| {
             (n as usize).min(FILE_TOUCH_MAX_CHARS)
         });
+    let links_tail = touch_links_tail(&namespace, project_root);
     let (mut reply, sent) = file_touch_render(
         &files,
         &per_file,
@@ -2517,6 +2620,7 @@ pub(crate) async fn file_touch_plan(
         &suppressed_keys,
         max_chars,
         true,
+        &links_tail,
     );
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
@@ -2552,6 +2656,7 @@ pub(crate) async fn file_touch_plan(
                 &suppressed_keys,
                 max_chars,
                 false,
+                &links_tail,
             )
             .0;
         }
@@ -2575,6 +2680,7 @@ fn file_touch_render(
     suppressed_keys: &std::collections::HashSet<String>,
     max_chars: usize,
     suppress: bool,
+    links_tail: &str,
 ) -> (Value, Vec<String>) {
     let rows_per_file: Vec<Vec<Value>> = per_file
         .iter()
@@ -2606,15 +2712,48 @@ fn file_touch_render(
             "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
-    // The overflow line gets what is left of the budget, up to its cap.
-    let overflow_chars = if !not_looked_up.is_empty() {
-        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
-    } else {
-        0
+    let links_cap = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+    let left_out_named: Vec<String> = not_looked_up
+        .iter()
+        .map(|path| touch_line_path(path))
+        .collect();
+    let left_out_head = format!(
+        "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call)",
+        not_looked_up.len()
+    );
+    let left_out_note = (!not_looked_up.is_empty()).then(|| {
+        format!(
+            "{left_out_head}: {}. Call neurostrata_memories_for_file for each file.",
+            left_out_named.join(", ")
+        )
+    });
+    let left_out_alone = format!("{left_out_head}. Call neurostrata_memories_for_file for each.");
+    // The count alone, cut to `room` characters (its line break included);
+    // a cut that loses the count says nothing an agent can use, and the
+    // plugin could not tell it from memory text.
+    let left_out_cut = |room: usize| -> Option<String> {
+        let mut cut = String::new();
+        for c in left_out_head.chars() {
+            if units(&cut) + c.len_utf16() >= room {
+                break;
+            }
+            cut.push(c);
+        }
+        cut.starts_with(&format!("[NeuroStrata] {}", not_looked_up.len()))
+            .then_some(cut)
     };
-    let budget = max_chars
-        .saturating_sub(headings)
-        .saturating_sub(overflow_chars);
+    // The files-left-out line that fits in `room`: whole paths only, so a
+    // quoted path is never cut open.
+    let left_out_within = |room: usize, named: bool| -> Option<String> {
+        let note = left_out_note.as_ref()?;
+        if named && units(note) < room {
+            Some(note.clone())
+        } else if units(&left_out_alone) < room {
+            Some(left_out_alone.clone())
+        } else {
+            left_out_cut(room)
+        }
+    };
     // Every file's first memory, then every file's second; a memory that
     // governs two touched files is dealt once, for the first.
     let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -2631,12 +2770,154 @@ fn file_touch_render(
             }
         }
     }
+    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    // Only a memory sent whole carries side links, so only a file that sends
+    // one whose own side links were refused lacks them: the files that need
+    // the missing-links line, in touch order.
+    let lacking_links = |whole: &[Value]| -> Vec<&str> {
+        let sent_whole: std::collections::HashSet<usize> = whole
+            .iter()
+            .filter(|row| row["side_links_missing"] == true)
+            .map(file_of)
+            .collect();
+        files
+            .iter()
+            .enumerate()
+            .filter(|(n, entry)| entry["side_links_missing"] == true && sent_whole.contains(n))
+            .filter_map(|(_, entry)| entry["path"].as_str())
+            .collect()
+    };
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
     // alone exceed it: a rule the agent cannot see must still be named.
-    let (whole, pointers) = split_whole_within(dealt, budget);
-    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    // Beside the memories go two lines: the files-left-out line (the paths,
+    // or only their count and the call) and the missing-links line, which
+    // only a memory sent whole whose own side links were refused needs.
+    // One rank-order deal is tried for each size the missing-links line can
+    // take, plus one with every refused memory as a pointer, beside each
+    // form of the files-left-out line; of those, the one that sends the most
+    // memories whole wins, then the higher-ranked ones, then the lines that
+    // name more. Each deal is greedy, so this is not the best packing of
+    // every possible layout. At most six files are looked up, so there
+    // are at most 64 sets of busy files to size a missing-links line for.
+    let left_out_room = FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings));
+    let reserve_of = |line: &Option<String>| line.as_ref().map_or(0, |line| units(line) + 1);
+    let busy_paths: Vec<&str> = files
+        .iter()
+        .filter(|entry| entry["side_links_missing"] == true)
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    // The cap is on the names: the tail is the same in every variant.
+    let names_cap = links_cap + units(links_tail);
+    let mut links_rooms: Vec<usize> = vec![0];
+    for mask in 1usize..(1 << busy_paths.len()) {
+        let set: Vec<&str> = busy_paths
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| mask & (1 << n) != 0)
+            .map(|(_, path)| *path)
+            .collect();
+        // Each variant of the line for this set, longest first, down to
+        // "each file touched".
+        let mut max = names_cap;
+        loop {
+            let line = touch_links_note(&set, max, links_tail);
+            let size = units(&line);
+            links_rooms.push(size + 1);
+            if size == 0 || size > max {
+                break;
+            }
+            max = size - 1;
+        }
+    }
+    links_rooms.sort_unstable();
+    links_rooms.dedup();
+    // The deal beside a files-left-out line of `reserve` characters and a
+    // missing-links room of `room`; None when that room does not match the
+    // deal (no memory needs the line, or the line it needs does not fit).
+    let deal = |reserve: usize, room: usize| -> Option<(Vec<Value>, Vec<Value>, usize)> {
+        let budget = max_chars
+            .saturating_sub(headings)
+            .saturating_sub(reserve)
+            .saturating_sub(room);
+        let (whole, pointers) = split_whole_within(dealt.clone(), budget);
+        let lack = lacking_links(&whole);
+        if room == 0 {
+            if lack.is_empty() {
+                return Some((whole, pointers, 0));
+            }
+            // No line: the memories whose side links were refused keep
+            // their pointers.
+            let (whole, pointers) = split_whole_within_except(dealt.clone(), budget, |row| {
+                row["side_links_missing"] == true
+            });
+            return Some((whole, pointers, 0));
+        }
+        if lack.is_empty() || units(&touch_links_note(&lack, room - 1, links_tail)) >= room {
+            return None;
+        }
+        Some((whole, pointers, room))
+    };
+    let position: std::collections::HashMap<&str, usize> = dealt
+        .iter()
+        .enumerate()
+        .filter_map(|(n, row)| row["id"].as_str().map(|id| (id, n)))
+        .collect();
+    let ranks = |whole: &[Value]| -> Vec<usize> {
+        let mut ranks: Vec<usize> = whole
+            .iter()
+            .filter_map(|row| row["id"].as_str().and_then(|id| position.get(id).copied()))
+            .collect();
+        ranks.sort_unstable();
+        ranks
+    };
+    // A layout: its files-left-out line, what goes whole and as pointers,
+    // the missing-links room, the ranks sent whole, and whether it names
+    // the left-out paths.
+    type Layout = (
+        Option<String>,
+        Vec<Value>,
+        Vec<Value>,
+        usize,
+        Vec<usize>,
+        bool,
+    );
+    let mut best: Option<Layout> = None;
+    let named_left_out = left_out_within(left_out_room, true);
+    let count_left_out = left_out_within(left_out_room, false);
+    let mut left_out_choices = vec![(named_left_out.clone(), true)];
+    if count_left_out != named_left_out {
+        left_out_choices.push((count_left_out, false));
+    }
+    for (left_out, names_paths) in left_out_choices {
+        for &room in &links_rooms {
+            let Some((whole, pointers, room)) = deal(reserve_of(&left_out), room) else {
+                continue;
+            };
+            let rank = ranks(&whole);
+            let better = match &best {
+                None => true,
+                Some((_, best_whole, _, best_room, best_rank, best_names)) => {
+                    whole
+                        .len()
+                        .cmp(&best_whole.len())
+                        .then_with(|| best_rank.cmp(&rank))
+                        .then_with(|| names_paths.cmp(best_names))
+                        .then_with(|| room.cmp(best_room))
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
+                best = Some((left_out.clone(), whole, pointers, room, rank, names_paths));
+            }
+        }
+    }
+    let (left_out_line, whole, pointers, links_chars, _, _) =
+        best.expect("the layout without a missing-links line always deals");
+    let lack_links = lacking_links(&whole);
+    let links_note = (!lack_links.is_empty())
+        .then(|| touch_links_note(&lack_links, links_chars.saturating_sub(1), links_tail));
     let mut sent: Vec<String> = Vec::new();
     let mut files = files.to_vec();
     for row in whole {
@@ -2654,22 +2935,15 @@ fn file_touch_render(
         }
     }
     let mut reply = serde_json::json!({"files": files});
-    if !not_looked_up.is_empty() {
-        let note = format!(
-            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
-            not_looked_up.len(),
-            not_looked_up.join(", ")
-        );
-        let mut cut = String::new();
-        for c in note.chars() {
-            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
-                break;
-            }
-            cut.push(c);
-        }
-        if !cut.is_empty() {
-            reply["overflow"] = serde_json::json!(cut);
-        }
+    if let Some(line) = left_out_line {
+        reply["overflow"] = serde_json::json!(line);
+    }
+    // The plugins show `overflow` as it is, so the line goes there.
+    if let Some(note) = links_note {
+        reply["overflow"] = serde_json::json!(match reply["overflow"].as_str() {
+            Some(left_out) => format!("{note}\n{left_out}"),
+            None => note,
+        });
     }
     (reply, sent)
 }
@@ -5629,6 +5903,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
             }
+            if !retrieval.bridges_busy.is_empty() {
+                response["side_links_missing"] =
+                    serde_json::json!(side_links_missing(&[original_path], SAME_LOOKUP_ARGS));
+            }
             // An absolute path says what it was looked up as, so a miss on a
             // file outside every known root is visible rather than silent.
             if lookup.source != crate::paths::RootSource::Relative {
@@ -5757,8 +6035,17 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             if let Some(actions) = escalation.get("next_actions") {
                 response["next_actions"] = actions.clone();
             }
-            if let Some(reason) = escalation.get("suppressed_reason") {
-                response["suppressed_reason"] = reason.clone();
+            if let Some(reason) = escalation.get("suppressed_reason").and_then(Value::as_str) {
+                // A refused side-link read found no bridge; it did not show
+                // that none exists.
+                response["suppressed_reason"] = if response.get("side_links_missing").is_some() {
+                    Value::String(reason.replace(
+                        "no conceptual bridge",
+                        "conceptual bridge not checked: the side links were not read",
+                    ))
+                } else {
+                    Value::String(reason.to_string())
+                };
             }
             response.to_string()
         }
@@ -15884,6 +16171,7 @@ async fn handle_search_memory_result(
     };
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
+        let mut keyword_busy = outcome.keyword_busy;
         let mut results = outcome.results;
         // With `domain_expansion: false`, when the domain filter chose the
         // rows, only rows of the asked domains themselves stay.
@@ -15943,8 +16231,21 @@ async fn handle_search_memory_result(
                 .await;
             if let Err(e) = &lexical_outcome {
                 tracing::warn!("search_lexical blend failed for '{namespace}': {e}");
+                if crate::store::ladybug::is_store_busy(e) {
+                    // The store may already have reported the disk index.
+                    keyword_busy = Some(match keyword_busy {
+                        Some("lexical") | Some("lexical+lexical-inhouse") => {
+                            "lexical+lexical-inhouse"
+                        }
+                        _ => "lexical-inhouse",
+                    });
+                }
             }
             if let Ok(lexical_outcome) = lexical_outcome {
+                // The blend's matches are the keyword matches.
+                if !lexical_outcome.results.is_empty() {
+                    keyword_busy = None;
+                }
                 let lexical_by_id: std::collections::HashMap<String, f32> = lexical_outcome
                     .results
                     .iter()
@@ -16027,11 +16328,11 @@ async fn handle_search_memory_result(
             )
         };
         if results.is_empty() {
-            Ok(finalize_search_report(
-                scan_line(empty),
-                &arguments,
-                &results,
-            ))
+            let mut report = scan_line(empty);
+            if let Some(mode) = keyword_busy {
+                report.push_str(&format!("\n\n{}", keyword_matches_missing(mode)));
+            }
+            Ok(finalize_search_report(report, &arguments, &results))
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -16083,6 +16384,9 @@ async fn handle_search_memory_result(
                     "\n\nconflict_candidates: {}",
                     serde_json::to_string(&arr).unwrap_or_default()
                 ));
+            }
+            if let Some(mode) = keyword_busy {
+                report.push_str(&format!("\n\n{}", keyword_matches_missing(mode)));
             }
             if !domain_requested {
                 Ok(finalize_search_report(report, &arguments, &results))
@@ -22564,6 +22868,237 @@ mod tests {
             .await
             .expect("seed the rule");
         (store, id)
+    }
+
+    fn refuse_reads_of(store: &Arc<dyn VectorStore>, part: &'static str) {
+        let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        *ladybug.refused_part.lock().unwrap() = part;
+    }
+
+    /// A search whose keyword reads a busy store refuses says what is missing,
+    /// and the call it names never passes a refusal off as "nothing found".
+    #[tokio::test]
+    async fn a_search_without_its_keyword_matches_says_how_to_get_them() {
+        let (store, id) = store_with_one_rule("probe").await;
+        let search = |mode: &str, query: &str| {
+            handle_search_memory(
+                serde_json::json!({"query": query, "namespace": "probe", "mode": mode}),
+                Arc::new(StubEmbedder),
+                store.clone(),
+            )
+        };
+        let missing = |mode: &str| keyword_matches_missing(mode);
+        let says_missing = |reply: &str| reply.contains("Keyword matches are missing");
+        for mode in ["hybrid", "vector"] {
+            let whole = search(mode, "podman").await;
+            assert!(whole.contains(&id), "{mode}: {whole}");
+            assert!(!says_missing(&whole), "{mode}: {whole}");
+        }
+
+        // Hybrid reads both indexes and, both refused, names both; vector
+        // mode's blend reads the in-house index.
+        refuse_reads_of(&store, "keyword matches");
+        for (mode, ask) in [
+            ("hybrid", "lexical+lexical-inhouse"),
+            ("vector", "lexical-inhouse"),
+        ] {
+            let short = search(mode, "podman").await;
+            assert!(
+                short.contains(&id),
+                "the vector half still answers: {short}"
+            );
+            assert!(short.contains(&missing(ask)), "{mode}: {short}");
+        }
+        // A search that finds nothing at all says the keyword matches are
+        // missing, not only "no relevant memories".
+        store
+            .init("empty")
+            .await
+            .expect("create the empty namespace");
+        let nothing = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "empty", "mode": "hybrid"}),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert!(nothing.contains("No relevant memories found."), "{nothing}");
+        assert!(
+            nothing.contains(&missing("lexical+lexical-inhouse")),
+            "{nothing}"
+        );
+        let refused = search("lexical", "podman").await;
+        assert!(refused.contains("the database is busy"), "{refused}");
+        assert!(!refused.contains("No relevant memories"), "{refused}");
+
+        // Only the in-house index refused, after the disk index found
+        // nothing: the line names the in-house mode, the one that can still
+        // find them.
+        refuse_reads_of(&store, "in-house keyword index");
+        let inhouse = search("hybrid", "zzzz-no-such-word").await;
+        assert!(inhouse.contains(&missing("lexical-inhouse")), "{inhouse}");
+        let refused = search("lexical-inhouse", "podman").await;
+        assert!(refused.contains("busy"), "{refused}");
+        assert!(!refused.contains("No relevant memories"), "{refused}");
+
+        // The other index's matches will do.
+        refuse_reads_of(&store, "disk keyword index");
+        let other = search("hybrid", "podman").await;
+        assert!(other.contains(&id), "{other}");
+        assert!(!says_missing(&other), "{other}");
+
+        refuse_reads_of(&store, "");
+        for mode in ["lexical", "lexical-inhouse"] {
+            let fetched = search(mode, "podman").await;
+            assert!(fetched.contains(&id), "the named call gets them: {fetched}");
+        }
+    }
+
+    /// Following the busy-keyword hint works: the named mode without the
+    /// refused call's snapshot and offset returns the row, and keeping the
+    /// stale snapshot is refused.
+    #[tokio::test]
+    async fn the_busy_keyword_hint_leads_to_a_working_retry() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.init("probe").await.expect("init");
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        mock.upsert("probe", "r1", vector, payload("always use podman"))
+            .await
+            .expect("seed the rule");
+        mock.set_keyword_busy(Some("lexical"));
+        mock.serve_lexical(false);
+        let refused = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid",
+                "snapshot": "expired", "offset": 5}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(
+            refused.contains(&keyword_matches_missing("lexical")),
+            "hint given: {refused}"
+        );
+        mock.set_keyword_busy(None);
+        mock.serve_lexical(true);
+        let retry = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "lexical"}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(retry.contains("r1"), "retry as the hint says: {retry}");
+        let stale = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "lexical",
+                "snapshot": "expired"}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(stale.contains("SNAPSHOT"), "stale snapshot kept: {stale}");
+        let skipped = handle_search_memory(
+            serde_json::json!({"query": "podman", "namespace": "probe", "mode": "lexical",
+                "offset": 5}),
+            Arc::new(StubEmbedder),
+            mock.clone(),
+        )
+        .await;
+        assert!(
+            !skipped.contains("r1"),
+            "a kept offset skips the row: {skipped}"
+        );
+        assert!(
+            skipped.contains("No relevant memories found."),
+            "a kept offset gives an ordinary reply: {skipped}"
+        );
+    }
+
+    /// A scan cut short and refused keyword reads are both said, in that
+    /// order, before the search contract, whether or not rows come back.
+    #[tokio::test]
+    async fn an_incomplete_scan_and_refused_keyword_reads_are_both_said() {
+        for seeded in [false, true] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            mock.init("probe").await.expect("init");
+            if seeded {
+                let vector = StubEmbedder.embed("always use podman").await.unwrap();
+                mock.upsert("probe", "r1", vector, payload("always use podman"))
+                    .await
+                    .expect("seed the rule");
+            }
+            mock.set_search_incomplete(true);
+            mock.set_keyword_busy(Some("lexical"));
+            mock.serve_lexical(false);
+            let reply = handle_search_memory(
+                serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid"}),
+                Arc::new(StubEmbedder),
+                mock.clone(),
+            )
+            .await;
+            let scan = reply.find("search_scan: incomplete");
+            let busy = reply.find(&keyword_matches_missing("lexical"));
+            let contract = reply
+                .find("search_contract")
+                .expect("the search contract line");
+            assert!(scan.is_some() && busy.is_some(), "seeded {seeded}: {reply}");
+            assert!(scan < busy, "seeded {seeded}: scan line first: {reply}");
+            assert!(
+                busy < Some(contract),
+                "seeded {seeded}: lines before the contract: {reply}"
+            );
+            assert_eq!(
+                reply.contains("r1"),
+                seeded,
+                "seeded {seeded}: rows: {reply}"
+            );
+            assert_eq!(
+                reply.contains("No relevant memories found."),
+                !seeded,
+                "seeded {seeded}: empty notice: {reply}"
+            );
+        }
+    }
+
+    /// On a store whose own search reports the keyword reads refused, a
+    /// lexical blend that finds matches clears the line: the reply never
+    /// says the matches it shows are missing.
+    #[tokio::test]
+    async fn a_blend_with_keyword_matches_clears_the_busy_line() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        mock.upsert("probe", "r1", vector, payload("always use podman"))
+            .await
+            .expect("seed the rule");
+        mock.set_keyword_busy(Some("lexical"));
+        mock.serve_lexical(false);
+        let search = || {
+            handle_search_memory(
+                serde_json::json!({"query": "podman", "namespace": "probe", "mode": "hybrid"}),
+                Arc::new(StubEmbedder),
+                mock.clone(),
+            )
+        };
+        let flagged = search().await;
+        assert!(
+            flagged.contains(&keyword_matches_missing("lexical")),
+            "a blend that fails leaves the line: {flagged}"
+        );
+        // A blend refused as busy after the store reported the disk index
+        // names both modes.
+        mock.set_lexical_busy(true);
+        let both = search().await;
+        assert!(
+            both.contains(&keyword_matches_missing("lexical+lexical-inhouse")),
+            "{both}"
+        );
+        mock.set_lexical_busy(false);
+        mock.serve_lexical(true);
+        let blended = search().await;
+        assert!(blended.contains("r1"), "{blended}");
+        assert!(
+            !blended.contains("Keyword matches are missing"),
+            "{blended}"
+        );
     }
 
     #[tokio::test]
@@ -39702,9 +40237,575 @@ mod context_plan_tests {
         serde_json::from_str(&reply).expect("file touch json")
     }
 
+    /// A lookup or a touch whose side-link reads a busy store refuses names
+    /// the call that fetches them; a touch that sends nothing stays quiet.
+    #[tokio::test]
+    async fn a_lookup_without_its_side_links_says_how_to_get_them() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refuse = |part| {
+            let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+                .expect("ladybug store");
+            *ladybug.refused_part.lock().unwrap() = part;
+        };
+        let lookup = || async {
+            let args = json!({"namespace": "ns", "path": "src/one.rs"});
+            let reply = handle_memories_for_file(args, store.clone()).await;
+            serde_json::from_str::<Value>(&reply).expect("lookup json")
+        };
+        let line = side_links_missing(&["src/one.rs"], &touch_links_tail("ns", None));
+        let asked = side_links_missing(&["src/one.rs"], SAME_LOOKUP_ARGS);
+        assert_eq!(
+            asked,
+            "Side links are missing because the database was busy. To get them, call \
+             neurostrata_memories_for_file for src/one.rs, with the same arguments as before."
+        );
+        assert!(lookup().await.get("side_links_missing").is_none());
+        let quiet = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
+        assert!(quiet.get("overflow").is_none(), "{quiet}");
+
+        refuse("side links");
+        let short = lookup().await;
+        assert_eq!(short["side_links_missing"], json!(asked), "{short}");
+        assert_eq!(short["memories"][0]["id"], "rule:a", "{short}");
+        assert!(
+            short["suppressed_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("not checked") && !r.contains("no conceptual bridge")),
+            "{short}"
+        );
+
+        let s1 = json!({"session_id": "s1"});
+        let files = ["src/one.rs", "2", "3", "4", "5", "6", "src/seventh.rs"];
+        let first = touch(&store, &ledger, &files, s1.clone()).await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let overflow = first["overflow"].as_str().unwrap_or_default();
+        assert!(overflow.contains(&line), "{first}");
+        assert!(!overflow.contains("same arguments"), "{first}");
+        assert!(overflow.contains("src/seventh.rs"), "{first}");
+        let again = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert!(again.get("overflow").is_none(), "{again}");
+
+        // A pointer carries no side links, so nothing is missing from it.
+        let tiny = touch(&store, &ledger, &["src/one.rs"], json!({"max_bytes": 1})).await;
+        assert_ids(&tiny, "not_shown", &["rule:a"]);
+        assert!(tiny.get("overflow").is_none(), "{tiny}");
+    }
+
+    #[test]
+    fn the_missing_links_line_names_the_files_that_fit() {
+        let long = "d/".repeat(120);
+        let paths = ["a.rs", long.as_str(), "c.rs"];
+        let whole = touch_links_note(&paths, 1000, "");
+        assert!(
+            whole.ends_with(&format!("for a.rs, {long}, c.rs.")),
+            "{whole}"
+        );
+        let some = touch_links_note(&paths, 300, "");
+        assert!(
+            some.ends_with("for a.rs, each other file touched."),
+            "{some}"
+        );
+        assert!(some.len() <= 300, "{some}");
+        let none = touch_links_note(&paths, 0, "");
+        assert!(none.ends_with("for each file touched."), "{none}");
+    }
+
+    /// A long path's named line can take the room its file's memory needs;
+    /// the shorter generic line then goes instead, and the memory stays whole.
+    #[test]
+    fn a_long_path_falls_back_to_the_generic_links_line() {
+        let entry = serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
+        let reply = render_busy(
+            std::slice::from_ref(&entry),
+            std::slice::from_ref(&vec![row.clone()]),
+            600,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        // With room to spare the line names the path.
+        let roomy = render_busy(&[entry], &[vec![row]], 6500, "");
+        assert!(
+            roomy["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains(&"p".repeat(200))),
+            "{roomy}"
+        );
+        // Two busy files, one with a long path: both memories fit beside a
+        // line that names only the short path, not beside the full one.
+        let files = [
+            serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": true}),
+            serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
+        ];
+        let rule = |id: &str| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(150), "delivery_key": format!("{id}#k")});
+        let two = render_busy(&files, &[vec![rule("a")], vec![rule("b")]], 920, "");
+        assert_eq!(touched_ids(&two, 0, "memories"), ["a"], "{two}");
+        assert_eq!(touched_ids(&two, 1, "memories"), ["b"], "{two}");
+        assert!(
+            two["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains("for a, each other file touched.")),
+            "{two}"
+        );
+        // The layout that sends more memories whole wins: the other file's
+        // two rules go whole and the busy file's one goes as a pointer, which
+        // needs no missing-links line.
+        let sized = |id: &str, n: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k")});
+        let files = [
+            serde_json::json!({"path": "p".repeat(200), "memories": [], "not_shown": [], "side_links_missing": true}),
+            serde_json::json!({"path": "b", "memories": [], "not_shown": [], "side_links_missing": false}),
+        ];
+        let swap = render_busy(
+            &files,
+            &[
+                vec![sized("l", 380)],
+                vec![sized("s1", 150), sized("s2", 150)],
+            ],
+            1077,
+            "",
+        );
+        assert_eq!(touched_ids(&swap, 0, "not_shown"), ["l"], "{swap}");
+        assert_eq!(touched_ids(&swap, 1, "memories"), ["s1", "s2"], "{swap}");
+        assert!(swap.get("overflow").is_none(), "{swap}");
+    }
+
+    /// The line is about memories whose own side links were refused: a busy
+    /// file whose memory sent whole kept its links gets no line, and its
+    /// refused memory alone stays a pointer when the room is given back.
+    #[test]
+    fn the_missing_links_line_follows_the_memory_not_the_file() {
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = |id: &str, n: usize, busy: bool| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k"), "side_links_missing": busy});
+        let none = std::collections::HashSet::new();
+        // The first memory kept its links; the second, refused, does not fit.
+        let per_file = [vec![row("kept", 150, false), row("refused", 7000, true)]];
+        let (reply, _) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &per_file,
+            &[],
+            &none,
+            FILE_TOUCH_MAX_CHARS,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["kept"], "{reply}");
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["refused"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        // The refused memory sent whole brings the line.
+        let per_file = [vec![row("kept", 150, false), row("refused", 150, true)]];
+        let (reply, _) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &per_file,
+            &[],
+            &none,
+            FILE_TOUCH_MAX_CHARS,
+            false,
+            "",
+        );
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ["kept", "refused"],
+            "{reply}"
+        );
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("[NeuroStrata] Side links are missing")),
+            "{reply}"
+        );
+    }
+
+    /// A refused memory this context already holds is not sent again, so this
+    /// reply adds no line for it (an earlier task brief may have sent it
+    /// without side links: neurostrata-0kx9). The file still says its reads
+    /// were refused.
+    #[test]
+    fn the_missing_links_line_skips_a_memory_already_delivered() {
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "r#k", "side_links_missing": true});
+        let held: std::collections::HashSet<String> = ["r#k".to_string()].into();
+        let (reply, sent) = file_touch_render(
+            std::slice::from_ref(&entry),
+            &[vec![row]],
+            &[],
+            &held,
+            FILE_TOUCH_MAX_CHARS,
+            true,
+            "",
+        );
+        assert!(sent.is_empty(), "{reply}");
+        assert!(touched_ids(&reply, 0, "memories").is_empty(), "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert_eq!(reply["files"][0]["side_links_missing"], true, "{reply}");
+    }
+
+    /// Room the sent line does not use goes back to the memories: the line
+    /// named fewer files than the room was sized for, and another file's
+    /// memory now goes whole in what is left.
+    #[test]
+    fn the_missing_links_line_gives_back_room_it_does_not_use() {
+        let sized = |id: &str, n: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k")});
+        let entry = |p: String, busy: bool| serde_json::json!({"path": p, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let files = [
+            entry("a".into(), true),
+            entry("q".repeat(90), true),
+            entry("c".into(), false),
+        ];
+        let per_file = [
+            vec![sized("a1", 120), sized("a2", 300)],
+            vec![sized("q1", 200)],
+            vec![sized("c1", 90), sized("c2", 160)],
+        ];
+        let reply = render_busy(&files, &per_file, 1020, "");
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a1"], "{reply}");
+        assert_eq!(touched_ids(&reply, 2, "memories"), ["c1", "c2"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("[NeuroStrata] Side links are missing")),
+            "{reply}"
+        );
+    }
+
+    /// The line names the touch's namespace and, when it gave one, its
+    /// checkout, so the lookup it asks for selects the same generations.
+    #[test]
+    fn the_missing_links_line_names_the_touched_worktree() {
+        // A path that would split the line or the list is a JSON string.
+        let odd = touch_links_note(&["a\nb.rs", "c, d.rs", "e.rs"], 1000, "");
+        assert!(!odd.contains('\n'), "{odd}");
+        assert!(odd.ends_with(r#"for "a\nb.rs", "c, d.rs", e.rs."#), "{odd}");
+        // A path that starts with a quote is quoted too, so it never reads
+        // as another path's JSON form.
+        assert_ne!(touch_line_path("a\nb.rs"), touch_line_path(r#""a\nb.rs""#));
+        assert_eq!(touch_line_path(r#""a""#), r#""\"a\"""#);
+        assert_eq!(touch_links_tail("ns", None), ", with namespace \"ns\"");
+        // A quote or line break in the root stays inside its JSON string.
+        let tail = touch_links_tail("ns", Some("/w/a\"b\nc"));
+        assert_eq!(
+            tail,
+            r#", with namespace "ns" and project_root "/w/a\"b\nc""#
+        );
+        assert!(!tail.contains('\n'), "{tail}");
+        let line = touch_links_note(&["a.rs"], 1000, &tail);
+        assert!(line.ends_with(&format!("for a.rs{tail}.")), "{line}");
+        let entry = serde_json::json!({"path": "a.rs", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "a", "memory_type": "rule", "content": "x".repeat(150), "delivery_key": "a#k"});
+        let reply = render_busy(&[entry.clone()], &[vec![row.clone()]], 6500, &tail);
+        assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
+        // A long root does not crowd out the file's name: the cap is on names.
+        let long_root = touch_links_tail("ns", Some(&"r".repeat(300)));
+        let reply = render_busy(&[entry], &[vec![row]], 6500, &long_root);
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains("for a.rs, with namespace")),
+            "{reply}"
+        );
+    }
+
+    /// The files-left-out line is never cut before its count: a shorter cut
+    /// is left out, so the plugin can tell the line from memory text.
+    #[test]
+    fn the_files_left_out_line_keeps_its_count_or_goes() {
+        // The line takes the room it needs, not its whole cap: a busy rule
+        // that fits beside both lines goes whole.
+        let entry = serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": true});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(430), "delivery_key": "r#k", "side_links_missing": true});
+        let (reply, _) = file_touch_render(
+            &[entry],
+            &[vec![row]],
+            &["g, h.rs"],
+            &std::collections::HashSet::new(),
+            1000,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["r"], "{reply}");
+        let overflow = reply["overflow"].as_str().unwrap_or_default();
+        assert!(overflow.starts_with("[NeuroStrata] Side links"), "{reply}");
+        assert!(
+            overflow.contains(r#"1 more files not looked up (at most 6 per call): "g, h.rs"."#),
+            "{reply}"
+        );
+        let none = std::collections::HashSet::new();
+        let mut sent_some = false;
+        let mut shortened = false;
+        for max in 1..260 {
+            let (reply, _) =
+                file_touch_render(&[], &[], &["x.rs", "g, h.rs"], &none, max, false, "");
+            if let Some(line) = reply["overflow"].as_str() {
+                assert!(line.starts_with("[NeuroStrata] 2"), "{max}: {line}");
+                // A quoted path is never cut open.
+                assert_eq!(line.matches('"').count() % 2, 0, "{max}: {line}");
+                shortened |=
+                    line.ends_with("per call). Call neurostrata_memories_for_file for each.");
+                sent_some = true;
+            }
+        }
+        assert!(sent_some && shortened);
+        // A line shortened to the count takes only its own room: a rule that
+        // fits beside it goes whole.
+        let entry = serde_json::json!({"path": "a", "memories": [], "not_shown": [], "side_links_missing": false});
+        let row = serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(300), "delivery_key": "r#k"});
+        let long = "p".repeat(500);
+        let (reply, _) = file_touch_render(
+            &[entry],
+            &[vec![row]],
+            &[long.as_str()],
+            &none,
+            600,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["r"], "{reply}");
+        assert!(
+            reply["overflow"].as_str().is_some_and(
+                |o| o.ends_with("per call). Call neurostrata_memories_for_file for each.")
+            ),
+            "{reply}"
+        );
+        // Many left-out paths: the line stays within its cap and names the call.
+        let many: Vec<String> = (0..10_000).map(|n| format!("{n:0>100}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let (reply, _) = file_touch_render(&[], &[], &many, &none, 6500, false, "");
+        let line = reply["overflow"].as_str().unwrap_or_default();
+        assert!(
+            line.encode_utf16().count() < FILE_TOUCH_OVERFLOW_CHARS,
+            "{line}"
+        );
+        assert!(
+            line.contains("per call). Call neurostrata_memories_for_file"),
+            "{line}"
+        );
+        // The paths are named only when that costs no memory sent whole.
+        let entry = |path: &str, busy: bool| serde_json::json!({"path": path, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let rule = |n: usize, busy: bool| serde_json::json!({"id": "r", "memory_type": "rule", "content": "x".repeat(n), "delivery_key": "r#k", "side_links_missing": busy});
+        let long = "q".repeat(200);
+        let (tight, _) = file_touch_render(
+            &[entry("a", false)],
+            &[vec![rule(100, false)]],
+            &[long.as_str()],
+            &none,
+            354,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&tight, 0, "memories"), ["r"], "{tight}");
+        assert!(
+            tight["overflow"]
+                .as_str()
+                .is_some_and(|o| !o.contains(&long)),
+            "{tight}"
+        );
+        let (roomy, _) = file_touch_render(
+            &[entry("a", false)],
+            &[vec![rule(100, false)]],
+            &[long.as_str()],
+            &none,
+            6500,
+            false,
+            "",
+        );
+        assert!(
+            roomy["overflow"]
+                .as_str()
+                .is_some_and(|o| o.contains(&long)),
+            "{roomy}"
+        );
+        // A shorter missing-links line never leaves less for the memories.
+        let path = "p".repeat(60);
+        let omitted = "o".repeat(235);
+        let (both, _) = file_touch_render(
+            &[entry(&path, true)],
+            &[vec![rule(128, true)]],
+            &[omitted.as_str()],
+            &none,
+            617,
+            false,
+            r#", with namespace "n""#,
+        );
+        assert_eq!(touched_ids(&both, 0, "memories"), ["r"], "{both}");
+        // The choice runs the real deal: a busy rule beside another file's
+        // rule, and a short busy path, each keep what the count line sends.
+        let rule_id = |id: &str, n: usize, busy: bool| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(n), "delivery_key": format!("{id}#k"), "side_links_missing": busy});
+        let hundred = "h".repeat(100);
+        let (give_back, _) = file_touch_render(
+            &[entry("a", true), entry("c", false)],
+            &[
+                vec![rule_id("r", 300, true)],
+                vec![rule_id("b", 400, false)],
+            ],
+            &[hundred.as_str()],
+            &none,
+            743,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&give_back, 1, "memories"), ["b"], "{give_back}");
+        let (short, _) = file_touch_render(
+            &[entry("a", true)],
+            &[vec![rule_id("r", 300, true)]],
+            &["z"],
+            &none,
+            592,
+            false,
+            "",
+        );
+        assert_eq!(touched_ids(&short, 0, "memories"), ["r"], "{short}");
+    }
+
+    /// The missing-links line keeps a file-touch reply within its budget
+    /// however the deal turns out, and takes no room from a memory when no
+    /// file that needs the line sends one whole.
+    #[test]
+    fn the_missing_links_line_keeps_the_reply_within_its_budget() {
+        use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
+        let units = |s: &str| s.encode_utf16().count();
+        let entry = |path: &str, busy: bool| serde_json::json!({"path": path, "memories": [], "not_shown": [], "side_links_missing": busy});
+        let row = |id: &str, size: usize| serde_json::json!({"id": id, "memory_type": "rule", "content": "x".repeat(size), "delivery_key": format!("{id}#k")});
+        let heading = |path: &str| "[NeuroStrata Governing Memories for ]\n".len() + units(path);
+        // What the plugin shows: headings, whole lines, pointer lines and the
+        // overflow line with its line break.
+        let shown = |reply: &Value| -> usize {
+            let mut total = 0;
+            for file in reply["files"].as_array().unwrap() {
+                let (memories, pointers) = (
+                    file["memories"].as_array().unwrap(),
+                    file["not_shown"].as_array().unwrap(),
+                );
+                if memories.is_empty() && pointers.is_empty() {
+                    continue;
+                }
+                total += heading(file["path"].as_str().unwrap());
+                for m in memories {
+                    total += recall_line_chars(
+                        "rule",
+                        m["id"].as_str().unwrap(),
+                        m["content"].as_str().unwrap(),
+                    );
+                }
+                for m in pointers {
+                    total += recall_line_chars("rule", m["id"].as_str().unwrap(), NOT_SHOWN_NOTE);
+                }
+            }
+            total + reply["overflow"].as_str().map_or(0, |o| units(o) + 1)
+        };
+
+        // Both files lack side links. a and b's pointer do not fit together,
+        // so the deal sends only the long path's memory whole; the line is cut
+        // to the room it was given.
+        let (short, long) = ("s".repeat(50), "l".repeat(250));
+        let files = [entry(&short, true), entry(&long, true)];
+        let per_file = [vec![row("a", 6000)], vec![row("b", 50)]];
+        let reply = render_busy(&files, &per_file, FILE_TOUCH_MAX_CHARS, "");
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .unwrap()
+                .starts_with("[NeuroStrata] Side links are missing"),
+            "{reply}"
+        );
+        assert!(
+            shown(&reply) <= FILE_TOUCH_MAX_CHARS,
+            "{} > {FILE_TOUCH_MAX_CHARS}: {reply}",
+            shown(&reply)
+        );
+
+        // The busy file's only memory is a pointer, so no line goes out and
+        // the other file's memory keeps its room, to the character.
+        let files = [entry("a.rs", true), entry("b.rs", false)];
+        let per_file = [vec![row("a", 7000)], vec![row("b", 150)]];
+        let max = heading("a.rs")
+            + heading("b.rs")
+            + recall_line_chars("rule", "a", NOT_SHOWN_NOTE)
+            + recall_line_chars("rule", "b", &"x".repeat(150));
+        let reply = render_busy(&files, &per_file, max, "");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
+
+        // Both memories fit whole without the line, but not beside its room:
+        // the busy file's memory goes as a pointer, the room comes back, and
+        // the other file's memory still goes whole.
+        let per_file = [vec![row("a", 150)], vec![row("b", 150)]];
+        let max = heading("a.rs")
+            + heading("b.rs")
+            + recall_line_chars("rule", "a", &"x".repeat(150))
+            + recall_line_chars("rule", "b", &"x".repeat(150));
+        let reply = render_busy(&files, &per_file, max, "");
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(reply.get("overflow").is_none(), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
+
+        // One short busy path whose memory and named line fit exactly: the
+        // room taken is the named line's, not the longer generic one's.
+        let files = [entry("a.rs", true)];
+        let per_file = [vec![row("a", 100)]];
+        let line = touch_links_note(&["a.rs"], FILE_TOUCH_OVERFLOW_CHARS, "");
+        assert!(line.ends_with("for a.rs."), "{line}");
+        let max =
+            heading("a.rs") + recall_line_chars("rule", "a", &"x".repeat(100)) + units(&line) + 1;
+        let reply = render_busy(&files, &per_file, max, "");
+        assert_eq!(touched_ids(&reply, 0, "memories"), ["a"], "{reply}");
+        assert_eq!(reply["overflow"], serde_json::json!(line), "{reply}");
+        assert!(shown(&reply) <= max, "{reply}");
+
+        // The deal beside the room sends another file, whose named line does
+        // not fit it: the room grows, and the reply still fits its budget.
+        let files = [entry("a.rs", true), entry("bbbb.rs", true)];
+        let per_file = [vec![row("a", 2000)], vec![row("b", 101)]];
+        // b costs more whole than as a pointer, so the first deal sends a.rs alone.
+        assert!(
+            recall_line_chars("rule", "b", &"x".repeat(101))
+                > recall_line_chars("rule", "b", NOT_SHOWN_NOTE)
+        );
+        let max = heading("a.rs")
+            + heading("bbbb.rs")
+            + recall_line_chars("rule", "a", &"x".repeat(2000))
+            + recall_line_chars("rule", "b", NOT_SHOWN_NOTE);
+        let reply = render_busy(&files, &per_file, max, "");
+        assert_eq!(touched_ids(&reply, 0, "not_shown"), ["a"], "{reply}");
+        assert_eq!(touched_ids(&reply, 1, "memories"), ["b"], "{reply}");
+        assert!(
+            reply["overflow"]
+                .as_str()
+                .unwrap()
+                .ends_with("for bbbb.rs."),
+            "{reply}"
+        );
+        assert!(shown(&reply) <= max, "{} > {max}: {reply}", shown(&reply));
+    }
+
     /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.
     fn assert_ids(reply: &Value, key: &str, ids: &[&str]) {
         assert_eq!(touched_ids(reply, 0, key), ids, "{reply}");
+    }
+
+    /// `file_touch_render` as the touch calls it, each memory of a busy file
+    /// marked as one whose own side links were refused.
+    fn render_busy(files: &[Value], per_file: &[Vec<Value>], max: usize, tail: &str) -> Value {
+        let marked: Vec<Vec<Value>> = files
+            .iter()
+            .zip(per_file)
+            .map(|(entry, rows)| {
+                rows.iter()
+                    .cloned()
+                    .map(|mut row| {
+                        if entry["side_links_missing"] == true {
+                            row["side_links_missing"] = serde_json::json!(true);
+                        }
+                        row
+                    })
+                    .collect()
+            })
+            .collect();
+        let none = std::collections::HashSet::new();
+        file_touch_render(files, &marked, &[], &none, max, false, tail).0
     }
 
     /// The ids of what `reply` holds for its file `n`, under `key`

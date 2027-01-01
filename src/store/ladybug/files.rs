@@ -960,6 +960,9 @@ fn dedup_hits(hits: &mut Vec<MemoryHit>) {
 pub struct MultiFormMemoryRetrieval {
     pub hits: Vec<crate::graph_read::memories_for_file::MemoryHit>,
     pub candidate_truncated: bool,
+    /// The hits whose side-link reads a busy store refused, by id: each may
+    /// lack conceptual bridges.
+    pub bridges_busy: std::collections::HashSet<String>,
 }
 
 #[cfg(test)]
@@ -1020,12 +1023,12 @@ impl LadybugStore {
     ///
     /// Kept separate from candidate collection so a multi-form query enriches
     /// the merged, per-logical-file result exactly once rather than once per
-    /// spelling.
+    /// spelling. Returns the ids of the hits whose reads a busy store refused.
     pub(super) async fn enrich_conceptual_bridges(
         &self,
         namespace: &str,
         hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
-    ) {
+    ) -> std::collections::HashSet<String> {
         #[cfg(test)]
         if !hits.is_empty() {
             if BRIDGE_ENRICHMENT_TEST_ACTIVE.with(|flag| flag.get()) {
@@ -1056,17 +1059,29 @@ impl LadybugStore {
             |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
         let mut neighbors: BridgeNeighborCache = HashMap::new();
         let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
+        let mut busy_hits = std::collections::HashSet::new();
+        let failed = |error: anyhow::Error| {
+            tracing::warn!("a side-link read failed: {error:#}");
+            is_store_busy(&error)
+        };
         for hit in hits.iter_mut() {
+            let mut busy = false;
             let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
                 Vec::with_capacity(2);
             let mut seen_targets: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let Some(via_nodes) = self
+            let via_nodes = match self
                 .bridge_neighbors(namespace, &hit.id, &relations_vec, &mut neighbors)
                 .await
-            else {
-                hit.conceptual_bridges = bridges;
-                continue;
+            {
+                Ok(nodes) => nodes,
+                Err(error) => {
+                    if failed(error) {
+                        busy_hits.insert(hit.id.clone());
+                    }
+                    hit.conceptual_bridges = bridges;
+                    continue;
+                }
             };
             let mut seed_tokens: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
@@ -1075,11 +1090,15 @@ impl LadybugStore {
                 if bridges.len() >= 2 {
                     break;
                 }
-                let Some(targets) = self
+                let targets = match self
                     .bridge_neighbors(namespace, via_id, &relations_vec, &mut neighbors)
                     .await
-                else {
-                    continue;
+                {
+                    Ok(nodes) => nodes,
+                    Err(error) => {
+                        busy |= failed(error);
+                        continue;
+                    }
                 };
                 for (target_id, target_type) in targets.iter() {
                     if bridges.len() >= 2 {
@@ -1098,8 +1117,22 @@ impl LadybugStore {
                     }
                     if !payloads.contains_key(target_id) {
                         // A failed read is retried by the next hit, as before.
-                        let Ok(row) = self.get(namespace, target_id).await else {
-                            continue;
+                        #[cfg(test)]
+                        let refused = self
+                            .refuse_part_for_tests(&format!("side link target {target_id}"))
+                            .err();
+                        #[cfg(not(test))]
+                        let refused: Option<anyhow::Error> = None;
+                        let read = match refused {
+                            Some(error) => Err(error),
+                            None => self.get(namespace, target_id).await,
+                        };
+                        let row = match read {
+                            Ok(row) => row,
+                            Err(error) => {
+                                busy |= failed(error);
+                                continue;
+                            }
                         };
                         payloads.insert(target_id.clone(), row.map(|(_, payload)| payload));
                     }
@@ -1144,23 +1177,33 @@ impl LadybugStore {
                     });
                 }
             }
+            // Any refused read counts, even when later reads still filled the
+            // quota: the bridges sent may not be the ones a free store sends.
+            if busy {
+                busy_hits.insert(hit.id.clone());
+            }
             hit.conceptual_bridges = bridges;
         }
+        busy_hits
     }
 
     /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
-    /// walks, read once per enrichment pass. `None` when the read failed; a
-    /// failed read is not cached, so the next hit retries it.
+    /// walks, read once per enrichment pass. A failed read is not cached, so
+    /// the next hit retries it.
     async fn bridge_neighbors(
         &self,
         namespace: &str,
         id: &str,
         relations: &[String],
         cache: &mut BridgeNeighborCache,
-    ) -> Option<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, String)>> {
         if let Some(cached) = cache.get(id) {
-            return Some(cached.clone());
+            return Ok(cached.clone());
         }
+        #[cfg(test)]
+        self.refuse_part_for_tests("side links")?;
+        #[cfg(test)]
+        self.refuse_part_for_tests(&format!("side links of {id}"))?;
         let nodes = self
             .related(crate::traits::RelatedRequest {
                 namespace,
@@ -1173,14 +1216,13 @@ impl LadybugStore {
                 cursor: None,
                 cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
             })
-            .await
-            .ok()?
+            .await?
             .nodes
             .into_iter()
             .map(|n| (n.id, n.memory_type))
             .collect::<Vec<_>>();
         cache.insert(id.to_string(), nodes.clone());
-        Some(nodes)
+        Ok(nodes)
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
@@ -1433,7 +1475,8 @@ impl LadybugStore {
             )
             .await?;
         // One enrichment pass over the final per-logical-file hit set.
-        self.enrich_conceptual_bridges(namespace, &mut retrieval.hits)
+        retrieval.bridges_busy = self
+            .enrich_conceptual_bridges(namespace, &mut retrieval.hits)
             .await;
         Ok(retrieval)
     }
@@ -1551,6 +1594,7 @@ impl LadybugStore {
         Ok(MultiFormMemoryRetrieval {
             hits,
             candidate_truncated,
+            bridges_busy: std::collections::HashSet::new(),
         })
     }
 }

@@ -20,6 +20,7 @@ use super::escape_ladybug_string;
 use super::exact_prefixed_bare_row;
 use super::generation_is_closed;
 use super::is_retired_at;
+use super::is_store_busy;
 use super::legacy_alias_exists;
 use super::logical_path_in_namespace;
 use super::norm_path;
@@ -381,6 +382,7 @@ pub(super) async fn search_inner_with_prefilter(
             results: Vec::new(),
             mode: crate::traits::DomainMatchMode::Vector,
             incomplete: false,
+            keyword_busy: None,
             window_filled: false,
         });
     }
@@ -487,13 +489,14 @@ pub(super) async fn search_inner_with_prefilter(
     }
 
     let mut hybrid_lexical_primaries: Vec<SearchResult> = Vec::new();
+    let mut keyword_busy: Option<&'static str> = None;
     if search_mode == crate::traits::SearchMode::Hybrid
         && let Some(ref q) = query_text
         && !q.trim().is_empty()
     {
         let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
         let lex_fetch = (limit.max(5) * 4).max(20);
-        if let Ok(tantivy_out) = store
+        match store
             .search_tantivy_lexical_with_options(TantivyLexicalRequest {
                 namespace: &namespace,
                 query: q,
@@ -506,10 +509,16 @@ pub(super) async fn search_inner_with_prefilter(
             })
             .await
         {
-            hybrid_lexical_primaries = tantivy_out.results;
+            Ok(tantivy_out) => hybrid_lexical_primaries = tantivy_out.results,
+            Err(error) => {
+                tracing::warn!("hybrid search: keyword read failed: {error:#}");
+                if is_store_busy(&error) {
+                    keyword_busy = keyword_busy.or(Some("lexical"));
+                }
+            }
         }
-        if hybrid_lexical_primaries.is_empty()
-            && let Ok(fts_out) = store
+        if hybrid_lexical_primaries.is_empty() {
+            match store
                 .search_lexical(crate::traits::LexicalSearchRequest {
                     namespace: &namespace,
                     query: q,
@@ -521,16 +530,34 @@ pub(super) async fn search_inner_with_prefilter(
                     fuzzy_max_distance: 1,
                 })
                 .await
-        {
-            hybrid_lexical_primaries = fts_out
-                .results
-                .into_iter()
-                .filter(|r| {
-                    include_code_ast
-                        || (r.payload.memory_type != "code_ast"
-                            && r.payload.memory_type != "doc_section")
-                })
-                .collect();
+            {
+                Ok(fts_out) => {
+                    hybrid_lexical_primaries = fts_out
+                        .results
+                        .into_iter()
+                        .filter(|r| {
+                            include_code_ast
+                                || (r.payload.memory_type != "code_ast"
+                                    && r.payload.memory_type != "doc_section")
+                        })
+                        .collect();
+                }
+                Err(error) => {
+                    tracing::warn!("hybrid search: in-house keyword read failed: {error:#}");
+                    if is_store_busy(&error) {
+                        // Both indexes refused: each holds matches the
+                        // other may lack, so the reply names both.
+                        keyword_busy = Some(match keyword_busy {
+                            Some("lexical") => "lexical+lexical-inhouse",
+                            _ => "lexical-inhouse",
+                        });
+                    }
+                }
+            }
+        }
+        // Either index's matches will do.
+        if !hybrid_lexical_primaries.is_empty() {
+            keyword_busy = None;
         }
     }
 
@@ -676,29 +703,14 @@ pub(super) async fn search_inner_with_prefilter(
                     }
                 }
 
-            // Step 1: Base vector search (exact scan).
-            //
-            // LadybugDB executes `array_distance(m.embedding, query)` over
-            // candidate rows in the namespace. This is an exact distance scan
-            // (no HNSW/ANN index) because LadybugDB dynamic vector extension
-            // loading is intentionally disabled (LOAD vector is WAL-logged and
-            // can brick DB reopen across binary versions; see memory 98d82a06).
-            // Deterministic tie-break: ORDER BY dist ASC, m.id ASC.
-            //
-            // Structural nodes are stored with an all-zero embedding, and the
-            // distance from an all-zero row is the query vector's own magnitude
-            // -- the same value for every one of them, whatever was asked. Left
-            // in, they tie with each other and can fill the limit with path
-            // stubs. They stay reachable through the graph expansion in step 2,
-            // which is where they are actually useful.
-            //
-            // ORDER BY dist ASC, id ASC gives deterministic tie-breaking so the
-            // same query returns the same rows across runs.
-            //
-            // Optional exact in-memory dot-product prefilter (default OFF):
-            // NEUROSTRATA_VECTOR_PREFILTER=exact_dot narrows the exact scan to
-            // the highest-dot ids. It never approximates: non-unit vectors,
-            // width mismatches or query errors fall back to the full scan.
+            // Step 1: exact vector scan (`array_distance`, no ANN index: dynamic vector
+            // extension loading stays disabled, see memory 98d82a06). ORDER BY dist ASC,
+            // m.id ASC keeps ties deterministic across runs. Structural nodes (all-zero
+            // embeddings) all score the query's own magnitude and would fill the limit
+            // with path stubs, so they are left out here and reached through step 2's
+            // graph expansion. NEUROSTRATA_VECTOR_PREFILTER=exact_dot (default off)
+            // narrows the scan to the highest-dot ids; non-unit vectors, width
+            // mismatches or query errors fall back to the full scan.
             let mut prefilter_scores: Option<HashMap<String, f32>> = None;
             if prefilter_requested && fetch_limit > 0 {
                 let prefilter_query =
@@ -962,14 +974,10 @@ pub(super) async fn search_inner_with_prefilter(
                     continue;
                 }
 
-                // Usage boost: ln(1+n) gives a real gain even at n=1, and the
-                // cap at half distance preserves semantic ranking order.
-                //
-                // FEATURE-4: provenance earns a share of that same capped
-                // budget. It is added *inside* the cap rather than after it --
-                // subtracting from `distance` a term that was never itself
-                // bounded is how a tie-breaker quietly becomes an override and
-                // starts returning the wrong memory for the right reason.
+                // Usage boost: ln(1+n) gains even at n=1; the cap at half distance keeps
+                // semantic order. FEATURE-4: provenance shares that capped budget, added
+                // inside the cap: an unbounded term subtracted from `distance` turns a
+                // tie-breaker into an override that returns the wrong memory.
                 let access_count = metadata_val.get("access_count").and_then(|v| v.as_i64()).unwrap_or(0);
                 let n = access_count.max(0) as f32;
                 let gain = 0.05 * (1.0 + n).ln();
@@ -1334,12 +1342,10 @@ pub(super) async fn search_inner_with_prefilter(
                 (usize, Option<usize>, f32, f32),
             > = std::collections::HashMap::new();
 
-            // Step 2: Hybrid GraphRAG — directed evidence expansion.
-            // Four bounded queries replace the old undirected ones, each using
-            // label(e) for the relationship name and an outgoing flag for direction.
-            // The expansion is NOT domain-filtered: a topology fact's GOVERNS neighbour
-            // is the context that made the fact worth recalling, and filtering it away
-            // would break the one-hop path the parent spec §4.2.3 depends on.
+            // Step 2: directed evidence expansion, seven bounded queries (see
+            // `expansion_queries`).
+            // Not domain-filtered: a fact's GOVERNS neighbour is the context that made
+            // it worth recalling (the one-hop path of parent spec §4.2.3).
             if !primary_ids.is_empty() {
                 let id_list = primary_ids.iter()
                     .map(|id| format!("'{}'", escape_ladybug_string(id)))
@@ -1736,20 +1742,12 @@ pub(super) async fn search_inner_with_prefilter(
                 }
             }
 
-            // Merge reasoning-inferred rows: a row that the vector/graph pass
-            // did not surface but reasoning derived (and whose payload was
-            // hydrated to real content) joins the result set. Empty-stub rows
-            // carry no content and are never merged, so reasoning cannot
-            // invent a result.
-            //
-            // Admission applies the same predicates the preceding passes
-            // apply, because `ReasoningAdapter::execute` returns a hydrated
-            // row for the query itself whenever the query equals a memory
-            // id, even with no ontology expansion — an unfiltered merge
-            // would hand back rows every preceding pass excluded: retired
-            // and mesh-conflicting rows, registry rows, archived rows and
-            // task / structural row classes (gated by the same escape
-            // hatches), and rows outside the requested domains.
+            // Merge reasoning-inferred rows with hydrated content (empty stubs never
+            // merge, so reasoning cannot invent a result). Admission repeats the earlier
+            // passes' filters, because `ReasoningAdapter::execute` returns a hydrated row
+            // for a query equal to a memory id: unfiltered, it would bring back retired,
+            // mesh-conflicting, registry, archived, task/structural and out-of-domain
+            // rows the earlier passes left out.
             for inferred in inferred_results {
                 if inferred.payload.content.is_empty() {
                     continue;
@@ -1861,6 +1859,7 @@ pub(super) async fn search_inner_with_prefilter(
                 results,
                 mode,
                 incomplete,
+                keyword_busy,
                 window_filled,
             })
         })
