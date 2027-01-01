@@ -48880,12 +48880,12 @@ mod tests {
         assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
         release_for_real_claim(&store, &task_id).await;
         let settled = once_call(&store, &ledger, Some(&task_id), main).await;
-        // The new epoch's claim sent the context, so a further claim of the
-        // same task leaves it out whole (neurostrata-x6jw).
-        assert!(
-            settled.get("auto_retrieved_context").is_none()
-                && settled["context_already_delivered"].is_string(),
-            "a further claim must converge on held: {settled}"
+        // Full rows are asked for, so the context is never left out whole
+        // (neurostrata-x6jw): its rows are held one by one.
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "a further claim must converge on held"
         );
     }
 

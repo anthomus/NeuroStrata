@@ -423,8 +423,10 @@ async fn a_replayed_request_keeps_the_receipt() {
     let first = claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
     assert!(is_full(&first), "{first}");
     release(&store, &id).await;
+    // A reused request id is a resend: its earlier record is given back
+    // first, so the replay sends the context whole and records it again.
     let replay = claim_on(&store, &ledger, &id, json!({ "request_id": "r1" })).await;
-    assert!(is_short(&replay), "{replay}");
+    assert!(is_full(&replay), "{replay}");
     release(&store, &id).await;
     let third = claim_on(&store, &ledger, &id, json!({ "request_id": "r2" })).await;
     assert!(is_short(&third), "{third}");
