@@ -6091,12 +6091,13 @@ mod tests {
             Some(&serde_yaml::Value::from("NeuroStrata-Task-Agent"))
         );
         assert!(front.get("description").is_some());
-        let body = |md: &str| {
-            md.replace("\r\n", "\n")
-                .split_once("\n---\n")
-                .map(|(_, b)| b.to_string())
-        };
-        assert_eq!(body(&written), body(EMBEDDED_NEUROSTRATA_TASK_AGENT_MD));
+        // The copy is written LF, whatever the shared file's line ends.
+        assert!(!written.contains('\r'), "{written}");
+        let body = |md: &str| md.split_once("\n---\n").map(|(_, b)| b.to_string());
+        assert_eq!(
+            body(&written),
+            body(&EMBEDDED_NEUROSTRATA_TASK_AGENT_MD.replace("\r\n", "\n"))
+        );
         // OpenCode's copy keeps its map.
         let shared = std::fs::read_to_string(tmp.path().join(".agents/agents/NeuroStrata-Task.md"))
             .expect("read shared agent");
