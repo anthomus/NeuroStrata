@@ -36,9 +36,11 @@ function createMockDaemonServer({
   conceptualBridges = null,
   goldenRulesPrompt = null,
   rulesReadFailed = undefined,
-  fileLookupDelayMs = 0
+  fileLookupDelayMs = 0,
+  taskListDelayMs = 0
 } = {}) {
   const counters = {
+    abortedFileLookups: 0,
     memoriesForFile: 0,
     memoriesForFileLookups: 0,
     toolsList: 0,
@@ -67,9 +69,17 @@ function createMockDaemonServer({
           const payload = JSON.parse(body)
           const id = payload.id ?? 0
           const method = payload.method
+          const delay =
+            payload.params?.name === 'neurostrata_task_list'
+              ? taskListDelayMs
+              : 0
           const respond = (resultObj, errorObj = null) => {
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(makeMockRpcResponse(id, resultObj, errorObj))
+            const send = () => {
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(makeMockRpcResponse(id, resultObj, errorObj))
+            }
+            if (delay) setTimeout(send, delay)
+            else send()
           }
           if (method !== 'tools/list' && method !== 'tools/call') {
             respond(null, { code: -32601, message: 'Unknown method' })
@@ -100,8 +110,13 @@ function createMockDaemonServer({
               name === 'neurostrata_context_plan'
                 ? (args.files ?? [])
                 : [args.path].filter((p) => typeof p === 'string')
-            if (name === 'neurostrata_memories_for_file')
+            if (name === 'neurostrata_memories_for_file') {
               counters.memoriesForFileLookups++
+              // The client closed the request before it was answered.
+              res.on('close', () => {
+                if (!res.writableEnded) counters.abortedFileLookups++
+              })
+            }
             counters.memoriesForFile += paths.length
             counters.memoriesForFilePaths.push(...paths)
             const bodyFor = (path) => ({

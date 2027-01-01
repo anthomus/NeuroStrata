@@ -3277,6 +3277,72 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     }
   })
 
+  // The lookup budget counts from the start of the launch check, so a slow
+  // task listing leaves less time for the optional lookups.
+  it('PreToolUse delegate_task with a slow task listing and slow lookups still launches in time', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListDelayMs: 1500,
+      fileLookupDelayMs: 700
+    })
+    try {
+      await start(url)
+      const files = 'src/a.rs src/b.rs src/c.rs src/d.rs src/e.rs'
+      const began = Date.now()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { tasks: [{ goal: `first: ${files}` }] }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(Date.now() - began < 3800, `took ${Date.now() - began} ms`)
+      assert.ok(
+        out.hookSpecificOutput.updatedInput.tasks[0].goal.includes(
+          '### Injected daemon context'
+        )
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  // A lookup still running when the budget ends is aborted, and the client
+  // is not left marked as hanging: the next daemon call still goes out.
+  it('PreToolUse delegate_task aborts a lookup past the budget', async () => {
+    // Two task listings of 0.8 s each: the lookup starts at about 1.6 s and
+    // would answer at 3.4 s, after the 3 s budget but within its own 2 s
+    // request timeout.
+    const { server, url, counters } = await createMockDaemonServer({
+      taskListDelayMs: 800,
+      fileLookupDelayMs: 1800
+    })
+    try {
+      await start(url)
+      const began = Date.now()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { tasks: [{ goal: 'edit src/a.rs' }] }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(Date.now() - began < 3300, `took ${Date.now() - began} ms`)
+      await new Promise((done) => setTimeout(done, 100))
+      assert.equal(counters.memoriesForFileLookups, 1)
+      assert.equal(counters.abortedFileLookups, 1)
+      const listings = counters.taskList
+      const again = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { tasks: [{ goal: 'a second launch' }] }
+      })
+      assert.equal(again.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(counters.taskList > listings, 'no daemon call after the abort')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse delegate_task puts the block in a top-level goal', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
