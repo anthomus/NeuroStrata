@@ -2511,6 +2511,11 @@ mod tests {
     /// by file, as `receiver.method("key")` with whitespace removed.
     const NOT_TASK_ROWS: &[(&str, &str, &str)] = &[
         (
+            "src/task/mod.rs",
+            r#"changed.insert("assignee")"#,
+            "task_update reply's changed map, filled from legacy_view",
+        ),
+        (
             "src/server.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments",
