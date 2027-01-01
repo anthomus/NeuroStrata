@@ -3216,6 +3216,10 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: input
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /no subagent prompt injection/
+      )
       assert.equal(input.tasks[0].goal, 'first job')
     } finally {
       server.close()
@@ -3264,6 +3268,10 @@ describe('subagent launch fails closed without the Golden Rules', () => {
           tool_input: { action: 'stop', subagent_id: 'sa-1', ...extra }
         })
         assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.match(
+          out.hookSpecificOutput.permissionDecisionReason,
+          /no subagent prompt injection/
+        )
       } finally {
         server.close()
         resetModuleState()
@@ -3301,6 +3309,54 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: { action: 'launch', tasks: [{ goal: 'job' }] }
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /no subagent prompt injection/
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task with a blank goal gets no block and is refused', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      for (const input of [{ tasks: [{ goal: '  ' }] }, { goal: '' }]) {
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'delegate_task',
+          tool_input: input
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.match(
+          out.hookSpecificOutput.permissionDecisionReason,
+          /carries no prompt/
+        )
+      }
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse delegate_task stop carrying a task prompt is guarded', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await start(url)
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'delegate_task',
+        tool_input: { action: 'stop', tasks: [{ prompt: 'job' }] }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /Subagent launch blocked/
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -3319,6 +3375,10 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         tool_input: { action: 'spawn', tasks: [{ goal: 'job' }] }
       })
       assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /no subagent prompt injection/
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -3536,6 +3596,64 @@ describe('subagent launch fails closed without the Golden Rules', () => {
       const target = { prompt: 'do the work' }
       await beforeExecFn({ tool: 'task', input: target })
       assert.ok(target.prompt.includes('### Injected daemon context'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  const startExec = async (url) => {
+    let beforeExecFn = null
+    await initialize({
+      config: {
+        namespace: 'ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      hooks: {
+        beforeToolExec: async (fn) => {
+          beforeExecFn = fn
+        }
+      }
+    })
+    return beforeExecFn
+  }
+
+  it('execute.before delegate_task puts the block in wrapped goals', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      const beforeExecFn = await startExec(url)
+      const input = { tasks: [{ goal: 'first job' }] }
+      const legacy = { goal: 'only job' }
+      await beforeExecFn({ tool: 'delegate_task', input })
+      await beforeExecFn({ tool: 'delegate_task', args: legacy })
+      assert.ok(input.tasks[0].goal.includes('### Injected daemon context'))
+      assert.ok(input.tasks[0].goal.endsWith('first job'))
+      assert.ok(legacy.goal.includes('### Injected daemon context'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('execute.before delegate_task stop is not a launch, a denied one keeps its goal', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      const beforeExecFn = await startExec(url)
+      await beforeExecFn({
+        tool: 'delegate_task',
+        input: { action: 'stop', subagent_id: 'sa-1' }
+      })
+      const input = { tasks: [{ goal: 'first job' }] }
+      await assert.rejects(
+        () => beforeExecFn({ tool: 'delegate_task', input }),
+        /no subagent prompt injection/
+      )
+      assert.equal(input.tasks[0].goal, 'first job')
     } finally {
       server.close()
       resetModuleState()

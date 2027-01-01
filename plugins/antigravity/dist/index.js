@@ -9025,26 +9025,34 @@ const DELEGATE_TASK_CONTROL_ACTIONS = new Set([
  */
 function subagentLaunchTargets(toolName, input) {
     const targets = collectSubagentPromptTargets(input);
-    if (toolName !== 'delegate_task' || !input || typeof input !== 'object') {
+    if (toolName !== 'delegate_task')
         return { targets, writeBack: () => { } };
-    }
-    const record = input;
-    const owners = [record, ...(Array.isArray(record.tasks) ? record.tasks : [])];
+    // The call itself and its `input`/`args` wrappers, as for `prompt`.
+    const records = [...targets];
     const goals = [];
-    for (const owner of owners) {
-        if (!owner || typeof owner !== 'object' || Array.isArray(owner))
-            continue;
-        const task = owner;
-        if (typeof task.goal !== 'string')
-            continue;
-        const proxy = { ...task, prompt: task.goal };
-        goals.push([task, proxy]);
-        targets.push(proxy);
+    let carriesTasks = false;
+    for (const record of records) {
+        const tasks = Array.isArray(record.tasks) ? record.tasks : [];
+        if (tasks.length > 0)
+            carriesTasks = true;
+        for (const owner of [record, ...tasks]) {
+            if (!owner || typeof owner !== 'object' || Array.isArray(owner))
+                continue;
+            const task = owner;
+            // A blank goal is no job: it is not given the block.
+            if (typeof task.goal !== 'string' || !task.goal.trim())
+                continue;
+            const proxy = { ...task, prompt: task.goal };
+            goals.push([task, proxy]);
+            targets.push(proxy);
+        }
     }
     // Hermes trims and lowercases the action. A control action that carries
-    // no goal starts nothing; one that does is guarded like a launch.
-    const action = typeof record.action === 'string' ? record.action.trim().toLowerCase() : '';
+    // no task, goal or prompt starts nothing; any other is guarded like a launch.
+    const named = records.find((record) => typeof record.action === 'string');
+    const action = named ? String(named.action).trim().toLowerCase() : '';
     if (DELEGATE_TASK_CONTROL_ACTIONS.has(action) &&
+        !carriesTasks &&
         goals.length === 0 &&
         targets.every((target) => typeof target.prompt !== 'string')) {
         return null;
