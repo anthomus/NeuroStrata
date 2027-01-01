@@ -180,10 +180,11 @@ async fn a_given_back_first_claim_brings_the_context_again() {
     assert!(is_full(&again), "{again}");
 }
 
-/// Not a check: prints the characters per top-level field of a fresh claim,
-/// a repeat claim, and a claim again after a release, in one context.
+/// A claim again after a release, in the same context, is smaller than the
+/// fresh claim by at least the subagent block it leaves out. Prints the
+/// characters per top-level field of each reply (shown with --nocapture).
 #[tokio::test]
-async fn claim_reply_sizes_for_x6jw() {
+async fn a_claim_again_after_release_is_smaller_by_the_context() {
     let store = store_with_namespace("MyProj").await;
     for (i, text) in [
         "Run the parser tests before every push; a red parser blocks the release.",
@@ -224,7 +225,7 @@ async fn claim_reply_sizes_for_x6jw() {
             .collect();
         fields.sort_by(|a, b| b.1.cmp(&a.1));
         println!(
-            "X6JW {label} total={} {:?}",
+            "claim reply {label}: total={} {:?}",
             reply.to_string().len(),
             fields
         );
@@ -236,4 +237,12 @@ async fn claim_reply_sizes_for_x6jw() {
     release(&store, &id).await;
     let again = claim_on(&store, &ledger, &id, json!({})).await;
     sizes("release+claim", &again);
+    let block = fresh["subagent_prompt_injection"].to_string().len();
+    assert!(block > 0, "{fresh}");
+    assert!(
+        again.to_string().len() + block <= fresh.to_string().len(),
+        "fresh {} again {} block {block}",
+        fresh.to_string().len(),
+        again.to_string().len()
+    );
 }
