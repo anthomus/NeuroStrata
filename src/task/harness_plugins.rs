@@ -1524,7 +1524,7 @@ fn codex_registration(path: &Path) -> CodexRegistration {
         Err(e) => return CodexRegistration::Broken(format!("{}: {e}", path.display())),
         // A pipe or a device would block the read.
         Ok(meta) if !meta.is_file() => {
-            return CodexRegistration::Broken(format!("{} is not a file", path.display()))
+            return CodexRegistration::Broken(format!("{} is not a file", path.display()));
         }
         Ok(_) => {}
     }
@@ -1576,13 +1576,13 @@ fn codex_registration(path: &Path) -> CodexRegistration {
     // A key that is set must hold text: an empty or non-text value replaces
     // the user's entry with one that cannot start.
     for key in ["command", "url"] {
-        if let Some(value) = entry.get(key) {
-            if value.as_str().is_none_or(|v| v.trim().is_empty()) {
-                return CodexRegistration::Broken(format!(
-                    "{}: mcp_servers.neurostrata.{key} is empty or not text",
-                    path.display()
-                ));
-            }
+        if let Some(value) = entry.get(key)
+            && value.as_str().is_none_or(|v| v.trim().is_empty())
+        {
+            return CodexRegistration::Broken(format!(
+                "{}: mcp_servers.neurostrata.{key} is empty or not text",
+                path.display()
+            ));
         }
     }
     let set = |key: &str| {
