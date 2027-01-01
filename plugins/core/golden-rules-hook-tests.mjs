@@ -8,7 +8,14 @@ import {
   trackedRules
 } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { resetModuleState } from './test-support.mjs'
-import { NS, LINE, RULE, withDaemon, blockOf } from './golden-rules-support.mjs'
+import {
+  NS,
+  LINE,
+  RULE,
+  withDaemon,
+  blockOf,
+  queueOf
+} from './golden-rules-support.mjs'
 import assert from 'node:assert/strict'
 
 beforeEach(() => resetModuleState())
@@ -1192,6 +1199,26 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(daemon.givenBack, ['*', '*'])
         assert.deepEqual(daemon.calls, [])
       }))
+
+    it('with no client the wildcard stays queued after the reply; without a session none is queued', async () => {
+      const core = await import('./dist/index.js')
+      core.resetClientForTesting()
+      core.deferHookReplyConfirmation()
+      try {
+        await core.rulesForHook({ ...HOOK, room: 9000, contextEmptied: true })
+        await core.hookReplyWritten()
+        assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+        await core.rulesForHook({
+          namespace: NS,
+          room: 9000,
+          contextEmptied: true
+        })
+        assert.deepEqual(queueOf({}), [])
+        await core.hookReplyWritten()
+      } finally {
+        core.deferHookReplyConfirmation(false)
+      }
+    })
 
     it('an exception while asking shows the failed line and keeps the wildcard', () =>
       withHook([RULE], async ({ core, daemon, written }) => {

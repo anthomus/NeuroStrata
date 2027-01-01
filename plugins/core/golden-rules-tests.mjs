@@ -857,6 +857,17 @@ describe('Golden Rules asked from the daemon', () => {
     )
   })
 
+  it('skip keeps within the 1,024 ids the daemon takes, dropping the oldest', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const skip = Array.from({ length: 1500 }, (_, i) => `rule-${i}`)
+        await core.fetchGoldenRules({ ...tracked, skip })
+        assert.deepEqual(calls[0].skip, skip.slice(-1024))
+      }
+    )
+  })
+
   it('max_bytes is kept within 1 to 6,500', async () => {
     await withDaemon(
       () => okReply(),
