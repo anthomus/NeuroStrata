@@ -4,14 +4,6 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
-## [Unreleased]
-
-## Upgrade Notes
-
-- **`neurostrata_task_update` replies are short (`src/task/mod.rs`).** The reply leaves out the task summary (`task`), `namespace`, the echoed history entry (`appended`) and the retired `graph_queries_count` and `graph_lookup_nudge`. It carries `id`, `title` and `status`, and only when they apply `transition`, `renamed`, `changed` (the stored value of each field the call set), `held_by_another_session`, `ruling_nudge` and `redactions`. `note_saved` replaces `appended`: `{at, chars, head}` with the note's first 80 characters, or the whole stored note when a secret was redacted from it. A client that read `task` from this reply reads it with `neurostrata_task_get`.
-
----
-
 ## [1.20.0] - 2026-12-31
 
 ## Upgrade Notes
