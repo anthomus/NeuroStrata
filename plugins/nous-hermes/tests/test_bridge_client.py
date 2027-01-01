@@ -395,6 +395,17 @@ class TestShimProject(unittest.TestCase):
             root, payload = self.run_hook("pre_llm_call", "s0", tmp)
             self.assertEqual((root, payload["resumed"]), (Path(tmp).resolve(), True))
 
+    def test_only_the_newest_start_texts_are_held(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            nous_hermes_shim, "_MAX_SESSIONS", 3, create=True
+        ):
+            for k in range(5):
+                self.run_hook("on_session_start", f"s{k}", tmp)
+            _, payload = self.run_hook("pre_llm_call", "s1", tmp)
+            self.assertNotIn("start_context", payload)
+            _, payload = self.run_hook("pre_llm_call", "s4", tmp)
+            self.assertEqual(payload["start_context"], "note of s4")
+
     def test_an_event_names_the_folder_first_and_the_program_last(self):
         root, _ = self.run_hook("pre_llm_call", "s", "/other", cwd=os.getcwd())
         self.assertEqual(root, Path(os.getcwd()).resolve())

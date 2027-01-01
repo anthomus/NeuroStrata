@@ -37,9 +37,9 @@ _HOOK_SPECS = [
 _MAX_SESSIONS = 1000
 
 
-def _remember(sessions: dict[str, str], session_id: str, folder: str) -> None:
+def _remember(sessions: dict[Any, Any], session_id: Any, value: Any) -> None:
     sessions.pop(session_id, None)
-    sessions[session_id] = folder
+    sessions[session_id] = value
     while len(sessions) > _MAX_SESSIONS:
         del sessions[next(iter(sessions))]
 
@@ -237,7 +237,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             if session_id and hook_name in _FOLDER_HOOKS:
                 _remember(started, session_id, project_root)
             if hook_name == "on_session_start":
-                held[session_id] = (project_root, "")
+                _remember(held, session_id, (project_root, ""))
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
                 started.pop(session_id or "", None)
@@ -249,7 +249,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             )
             if not result.get("ok"):
                 if start is not None:
-                    held[session_id] = start
+                    _remember(held, session_id, start)
                 if resumed:
                     started.pop(session_id, None)
                 err = result.get("error") or {}
@@ -273,7 +273,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             extra: dict[str, Any] = _warn(str(warning)) if warning else {}
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
                 if hook_name == "on_session_start":
-                    held[session_id] = (project_root, bridge_result["context"])
+                    _remember(held, session_id, (project_root, bridge_result["context"]))
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]
             if isinstance(bridge_result.get("modifiedArgs"), dict):
