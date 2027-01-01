@@ -22936,7 +22936,7 @@ mod tests {
             "a kept offset skips the row: {skipped}"
         );
         assert!(
-            !skipped.contains("ERROR") && skipped.contains("search_contract"),
+            skipped.contains("No relevant memories found."),
             "a kept offset gives an ordinary reply: {skipped}"
         );
     }
