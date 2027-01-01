@@ -11541,6 +11541,8 @@ pub async fn handle_task_update(
     // reply names the categories.
     let mut redactions = Vec::new();
     let note = arg_str(&args, "note").map(|raw| redact_into(raw, &mut redactions));
+    // A secret in the title alone must not make a clean note come back whole.
+    let note_redacted = !redactions.is_empty();
     // The title is the task's content (section 1.1), so renaming it means
     // rewriting content AND re-embedding: a title is what search_memory reads.
     let new_title = match args.get("title") {
@@ -12319,12 +12321,20 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    let appended = task
-        .task_field("history")
-        .and_then(Value::as_array)
-        .filter(|h| h.len() > history_before)
-        .and_then(|h| h.last())
-        .cloned();
+    // The entry that holds the caller's note: a rename, parent or blocker
+    // change in the same call appends its own entry after it.
+    let noted_entry = note.as_deref().and_then(|stored| {
+        task.task_field("history")
+            .and_then(Value::as_array)
+            .and_then(|h| h.get(history_before..))
+            .and_then(|added| {
+                added
+                    .iter()
+                    .rev()
+                    .find(|e| e.get("note").and_then(Value::as_str) == Some(stored))
+            })
+            .cloned()
+    });
     let summary = task_summary(&id, &task.payload, false);
     let mut reply = Map::new();
     reply.insert("id".to_string(), json!(id));
@@ -12336,13 +12346,11 @@ pub async fn handle_task_update(
     if let Some(r) = rename_note {
         reply.insert("renamed".to_string(), json!(r));
     }
-    if note.is_some() {
-        if let Some(saved) = appended
-            .as_ref()
-            .and_then(|entry| note_saved(entry, !redactions.is_empty()))
-        {
-            reply.insert("note_saved".to_string(), saved);
-        }
+    if let Some(saved) = noted_entry
+        .as_ref()
+        .and_then(|entry| note_saved(entry, note_redacted))
+    {
+        reply.insert("note_saved".to_string(), saved);
     }
     let mut changed = Map::new();
     if priority.is_some() {
@@ -12365,14 +12373,24 @@ pub async fn handle_task_update(
         reply.insert("changed".to_string(), Value::Object(changed));
     }
     // A note from a session that does not hold the task is allowed; the
-    // caller learns here that someone else is working on it.
-    if let Some(holder_session) = holder.session_id {
-        if arg_str(&args, "session_id") != Some(holder_session) {
-            reply.insert(
-                "held_by_another_session".to_string(),
-                json!({ "assignee": holder.assignee }),
-            );
-        }
+    // caller learns here that another session's live claim holds it. A done
+    // row's kept holder, an ended claim and a stale one do not count.
+    let row = task.payload.metadata.get("task");
+    let now = chrono::Utc::now().timestamp();
+    let held_live = !claim::is_unheld(row)
+        && matches!(
+            claim::liveness(
+                row.and_then(claim::read_claim).as_ref(),
+                claim::updated_at_of(row, now),
+                now
+            ),
+            KernelClaimState::Live
+        );
+    if held_live && effective_session.is_some() && !caller_matches_holder {
+        reply.insert(
+            "held_by_another_session".to_string(),
+            json!({ "assignee": holder.assignee }),
+        );
     }
     let nudge = ruling_nudge(&id, note.as_deref());
     if !nudge.is_null() {
@@ -22586,6 +22604,12 @@ mod tests {
         )
         .await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(
+            parsed["changed"]["parent_id"],
+            json!(replacement),
+            "the reply names the stored parent: {reply}"
+        );
         let (_, moved_row) = store.get("MyProj", &moved).await.unwrap().unwrap();
         assert_eq!(
             moved_row.metadata["contained_by"],
@@ -33214,6 +33238,163 @@ mod tests {
                 .is_some_and(|r| !r.is_empty()),
             "{text}"
         );
+    }
+
+    /// A rename, blocker or parent change in the same call writes its own
+    /// history entry after the note; the proof still names the note.
+    #[tokio::test]
+    async fn task_update_proves_the_note_beside_a_rename_blocker_or_parent_change() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        let update = |args: Value| {
+            let store = store.clone();
+            async move {
+                let text = handle_task_update(args, emb(), store).await;
+                serde_json::from_str::<Value>(&text)
+                    .unwrap_or_else(|e| panic!("json reply: {text} -- {e}"))
+            }
+        };
+
+        let renamed = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+            "title": "new work", "note": "3 of 5 done" }),
+        )
+        .await;
+        assert_eq!(
+            renamed["note_saved"]["head"],
+            json!("3 of 5 done"),
+            "{renamed}"
+        );
+        assert_eq!(renamed["title"], json!("new work"), "{renamed}");
+
+        let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
+        let blocked = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+            "blocked_by": [other], "note": format!("handoff: push with {key}") }),
+        )
+        .await;
+        assert_eq!(
+            blocked["note_saved"]["note"],
+            json!("handoff: push with [REDACTED:github_pat]"),
+            "{blocked}"
+        );
+        assert_eq!(
+            blocked["changed"]["blocked_by"],
+            json!([other]),
+            "{blocked}"
+        );
+
+        let cleared = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+            "blocked_by": [], "parent_id": parent, "note": "moved under the parent" }),
+        )
+        .await;
+        assert_eq!(
+            cleared["note_saved"]["head"],
+            json!("moved under the parent"),
+            "{cleared}"
+        );
+        assert_eq!(cleared["changed"]["parent_id"], json!(parent), "{cleared}");
+        let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            cleared["changed"]["blocked_by"], row.metadata["task"]["blocked_by"],
+            "{cleared}"
+        );
+
+        let unparented = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+            "parent_id": "" }),
+        )
+        .await;
+        assert_eq!(
+            unparented["changed"]["parent_id"],
+            Value::Null,
+            "{unparented}"
+        );
+    }
+
+    /// A secret in the new title alone leaves the clean note proved by its
+    /// head, not sent back whole.
+    #[tokio::test]
+    async fn task_update_a_secret_in_the_title_keeps_the_note_short() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let note = "a clean note that is long enough to be cut. ".repeat(4);
+        let text = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                "title": "rotate ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456", "note": note }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text} -- {e}"));
+        assert!(
+            reply["redactions"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty()),
+            "{text}"
+        );
+        assert!(reply["note_saved"].get("note").is_none(), "{text}");
+        assert_eq!(
+            reply["note_saved"]["chars"],
+            json!(note.chars().count()),
+            "{text}"
+        );
+    }
+
+    /// Only another session's live claim is named: not a stale claim, a
+    /// released one, or the caller's own session spelled with spaces.
+    #[tokio::test]
+    async fn task_update_names_no_holder_for_a_stale_released_or_own_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let note_by = |id: String, session: &'static str| {
+            let store = store.clone();
+            async move {
+                let text = handle_task_update(
+                    json!({ "namespace": "MyProj", "id": id, "session_id": session, "note": "seen" }),
+                    emb(),
+                    store,
+                )
+                .await;
+                serde_json::from_str::<Value>(&text)
+                    .unwrap_or_else(|e| panic!("json reply: {text} -- {e}"))
+            }
+        };
+        let claim = |id: String| {
+            let store = store.clone();
+            async move {
+                handle_task_claim(
+                    json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+                    store,
+                )
+                .await;
+            }
+        };
+
+        let own = create_task(&store, "MyProj", "own work", 2).await;
+        claim(own.clone()).await;
+        let padded = note_by(own.clone(), " ses_a ").await;
+        assert!(padded.get("held_by_another_session").is_none(), "{padded}");
+
+        let stale = create_task(&store, "MyProj", "stale work", 2).await;
+        claim(stale.clone()).await;
+        age_claim(&store, &stale).await;
+        let reply = note_by(stale.clone(), "ses_b").await;
+        assert!(reply.get("held_by_another_session").is_none(), "{reply}");
+
+        let released = create_task(&store, "MyProj", "released work", 2).await;
+        claim(released.clone()).await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": released, "session_id": "ses_a",
+                "status": "blocked", "note": "waiting" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply = note_by(released.clone(), "ses_b").await;
+        assert!(reply.get("held_by_another_session").is_none(), "{reply}");
     }
 
     /// A note from a session that does not hold the task is saved, and the
