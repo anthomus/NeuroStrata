@@ -11042,7 +11042,9 @@ export async function fileTouchRecallAfter(input) {
         return '';
     const { sessionId } = input;
     const fp = absoluteToolPath(filePath, input.cwd);
-    const agentId = input.agentId ?? (sessionId ? callerSession(sessionId).agentId : undefined);
+    const agentId = input.agentId ??
+        (input.hookEvent ? hookAgentId(input.hookEvent) : undefined) ??
+        (sessionId ? callerSession(sessionId).agentId : undefined);
     // The daemon scopes a subagent's context by (top-level session, agent): a
     // parent lifecycle reset must clear its child's ledger, and two subagents
     // of one session must not suppress each other's files (F0388/F0390).

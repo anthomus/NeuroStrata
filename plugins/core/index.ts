@@ -13315,6 +13315,8 @@ export async function fileTouchRecallAfter(input: {
   cwd: string
   sessionId?: string
   agentId?: string
+  // The host's hook event, so a subagent's call keeps its own ledger.
+  hookEvent?: Record<string, unknown>
   scope?: WorkingSetScope | null
 }): Promise<string> {
   const toolName = canonicalToolName(input.toolName)
@@ -13329,7 +13331,9 @@ export async function fileTouchRecallAfter(input: {
   const { sessionId } = input
   const fp = absoluteToolPath(filePath, input.cwd)
   const agentId =
-    input.agentId ?? (sessionId ? callerSession(sessionId).agentId : undefined)
+    input.agentId ??
+    (input.hookEvent ? hookAgentId(input.hookEvent) : undefined) ??
+    (sessionId ? callerSession(sessionId).agentId : undefined)
   // The daemon scopes a subagent's context by (top-level session, agent): a
   // parent lifecycle reset must clear its child's ledger, and two subagents
   // of one session must not suppress each other's files (F0388/F0390).

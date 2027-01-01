@@ -547,7 +547,7 @@ class TestShimTransformToolResult(unittest.TestCase):
         with patch.object(nous_hermes_shim, "call_bridge", return_value=bridge_reply) as call:
             nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
             hook = self.registered_hooks["transform_tool_result"]
-            out = hook(tool_name="read_file", args={"path": "a.rs"}, result="r", status="success")
+            out = hook(tool_name="read_file", args={"path": "a.rs"}, result="r", status="ok")
             sent = call.call_args[0][0]
         return out, sent
 

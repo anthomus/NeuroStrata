@@ -420,11 +420,18 @@ test("a read file's memories come after its text result, under their own heading
       payload: { ...tool, tool_response: result }
     })
     assert.equal(lookups.length, 0)
-    // An error result stays as it was, and costs no lookup.
-    const failed = await hook('transform_tool_result', {
-      payload: { ...tool, tool_response: result, event: { status: 'error' } }
-    })
-    assert.equal(failed.result.resultText, undefined)
+    // An error result stays as it was, and costs no lookup, however Hermes
+    // says so.
+    for (const error of [
+      { event: { status: 'error' } },
+      { event: { status: 'ok', error_type: 'ToolError' } },
+      { is_error: true, event: { status: 'ok' } }
+    ]) {
+      const failed = await hook('transform_tool_result', {
+        payload: { ...tool, tool_response: result, ...error }
+      })
+      assert.equal(failed.result.resultText, undefined, JSON.stringify(error))
+    }
     assert.equal(lookups.length, 0)
     const out = await hook('transform_tool_result', {
       payload: { ...tool, tool_response: result, event: { status: 'ok' } }

@@ -267,6 +267,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
       toolInput: asRecord(event?.input ?? event?.args),
       cwd: projectDir,
       sessionId,
+      hookEvent: asRecord(event),
       scope
     })
     // What else changed comes with the next prompt's message.

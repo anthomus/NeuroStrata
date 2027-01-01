@@ -329,6 +329,7 @@ async function postToolUseReply(projectDir, event) {
         toolInput: normalizedToolInput(event),
         cwd: projectDir,
         sessionId: scope.sessionId,
+        hookEvent: event,
         scope
       })
     : ''

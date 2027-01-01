@@ -1847,6 +1847,7 @@ export declare function fileTouchRecallAfter(input: {
     cwd: string;
     sessionId?: string;
     agentId?: string;
+    hookEvent?: Record<string, unknown>;
     scope?: WorkingSetScope | null;
 }): Promise<string>;
 export declare function initialize(ctx: any): Promise<void>;

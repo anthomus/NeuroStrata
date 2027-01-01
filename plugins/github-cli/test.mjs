@@ -1063,6 +1063,28 @@ test("postToolUse brings the read file's memories first, settled once the reply 
   assert.equal(lookedUp(failed.calls).length, 0)
 })
 
+test("a subagent's postToolUse looks the file up under its own agent", async () => {
+  const run = await runHookAgainstRecordingDaemon({
+    runner: GITHUB_RUNNER,
+    event: (root) => ({
+      sessionId: 'ses-github-file-sub',
+      agentId: 'agent-sub-1',
+      toolCallId: 'tool-sub',
+      cwd: root,
+      toolName: 'view',
+      toolArgs: { path: 'src/linked.rs' },
+      toolResult: { resultType: 'success', textResultForLlm: 'fn linked() {}' }
+    }),
+    env: { NEUROSTRATA_HOOK_EVENT: 'postToolUse' },
+    answer: fileFactAnswer('The linked file needs the word subfact.')
+  })
+  assert.equal(run.status, 0, run.stderr)
+  const [lookup] = run.calls.filter(
+    (c) => c.args?.trigger === 'file_touch' && c.args.files?.length > 0
+  )
+  assert.equal(lookup?.args.agent_id, 'agent-sub-1', JSON.stringify(run.calls))
+})
+
 test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {
   for (const [hook, kind] of [
     ['sessionStart', 'start'],
