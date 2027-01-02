@@ -119,6 +119,60 @@ async fn a_handoff_excerpt_renders_as_inert_quoted_data() {
     );
 }
 
+/// A last message over the cap ends at a whole word with "…", so the next
+/// agent knows text is missing. A later report without a message carries it
+/// on unchanged.
+#[tokio::test]
+async fn a_long_last_message_is_cut_at_a_word_and_marked() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    let message = (1..=90)
+        .map(|n| format!("step{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["excerpt"] = json!(message);
+    send(&f, "admin", ev, NOW + 5).await;
+    let quoted = |note: &str| {
+        note.split_once("Last message: \"")
+            .or_else(|| note.split_once(": \""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(quoted, _)| quoted.to_string())
+            .expect("the message is quoted")
+    };
+    let first = quoted(&notes(&task_of(&f.store, "t-1").await).pop().unwrap());
+    let kept = first.strip_suffix('…').expect("the cut is marked");
+    assert!(
+        message.starts_with(&format!("{kept} ")),
+        "whole words: {first}"
+    );
+    assert!(
+        first.chars().count() <= HANDOFF_EXCERPT_MAX_CHARS,
+        "the mark counts: {first}"
+    );
+
+    send(&f, "admin", event("compact", "ses-a", &f.root()), NOW + 10).await;
+    let later = notes(&task_of(&f.store, "t-1").await).pop().unwrap();
+    assert!(later.contains("No message with this report."), "{later}");
+    assert_eq!(quoted(&later), first);
+}
+
+#[test]
+fn cut_message_marks_only_what_it_cuts() {
+    let max = HANDOFF_EXCERPT_MAX_CHARS;
+    let fits = "é".repeat(max);
+    assert_eq!(cut_message(&fits), fits);
+    // No space to cut at: cut between characters.
+    let solid = "é".repeat(max + 1);
+    assert_eq!(cut_message(&solid), format!("{}…", "é".repeat(max - 1)));
+    // A word that ends right at the limit stays.
+    let word = "a".repeat(max - 1);
+    assert_eq!(cut_message(&format!("{word} more")), format!("{word}…"));
+    // One long word at the end is cut, not dropped with most of the text.
+    let link = format!("see {}", "x".repeat(max));
+    assert_eq!(cut_message(&link), format!("see {}…", "x".repeat(max - 5)));
+}
+
 /// A handoff note saved on compact must refresh the session file so the next
 /// session start sees it (the file is the on-disk handoff the hooks read).
 #[tokio::test]
