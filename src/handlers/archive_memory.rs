@@ -235,7 +235,10 @@ pub async fn archive_memory(
         &store,
         &namespace,
         &arguments,
-        Some(id.as_str()),
+        Some(crate::task::Retired {
+            id: effective_id.as_str(),
+            successor: None,
+        }),
     )
     .await;
     // Class M (Wave 3): the tombstone's sync record goes through

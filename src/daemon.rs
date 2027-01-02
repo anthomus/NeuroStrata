@@ -2370,6 +2370,19 @@ async fn handle_delete(
             eprintln!("delete of {} in {} failed: {}", req.id, req.namespace, e);
             (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         })?;
+    // A deleted rule's row is gone, so only its id can take its saved line
+    // out of the session file when a rule read fails.
+    let retired = crate::task::Retired {
+        id: &req.id,
+        successor: None,
+    };
+    crate::task::refresh_session_file_after_memory_mutation(
+        &state.vector_store,
+        &namespace,
+        &serde_json::json!({}),
+        Some(retired),
+    )
+    .await;
     Ok("OK")
 }
 

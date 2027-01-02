@@ -1167,9 +1167,9 @@ fn an_odd_memory_type_keeps_its_rule_readable() {
     });
 }
 
-/// A write that archived or replaced a rule names it, so its line goes even
-/// when the other read fails and its row is not among the rows read; the
-/// other lines stay whole. Without the name the line stays.
+/// A delete names the rule it removed, so its line goes even when the other
+/// read fails and its row is no longer there to be read; the other lines stay
+/// whole. Without the name the line stays.
 #[test]
 fn a_failed_read_drops_a_retired_rule_and_keeps_the_rest() {
     with_store(|store, root| async move {
@@ -1196,7 +1196,16 @@ fn a_failed_read_drops_a_retired_rule_and_keeps_the_rest() {
         let unnamed = stored_session(root)["golden_rules"].clone();
         assert!(has(&unnamed, "p-1"), "{unnamed}");
 
-        refresh_session_file_after_memory_mutation(&faulty, NS, &args, Some("p-1")).await;
+        refresh_session_file_after_memory_mutation(
+            &faulty,
+            NS,
+            &args,
+            Some(Retired {
+                id: "p-1",
+                successor: None,
+            }),
+        )
+        .await;
         let mut left = before.as_array().unwrap().clone();
         left.retain(|l| !l.as_str().unwrap().contains(" p-1: "));
         let file = stored_session(root);
@@ -1215,9 +1224,140 @@ fn a_full_read_is_unchanged_by_a_retired_rule() {
         store.delete(NS, "p-1").await.unwrap();
         refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
         let unnamed = stored_session(root)["golden_rules"].clone();
-        refresh_session_file_after_memory_mutation(&store, NS, &args, Some("p-1")).await;
+        refresh_session_file_after_memory_mutation(
+            &store,
+            NS,
+            &args,
+            Some(Retired {
+                id: "p-1",
+                successor: None,
+            }),
+        )
+        .await;
         let named = stored_session(root)["golden_rules"].clone();
         assert_eq!(named, unnamed);
         assert!(named.to_string().contains(" p-2: "), "{named}");
+    });
+}
+
+/// The saved lines after a failed global read, and a test for one line.
+async fn lines_after_failed_global_read(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    retired: Option<Retired<'_>>,
+) -> Vec<Value> {
+    let mut faulty = FaultStore::new(store.clone());
+    faulty.fail_list_namespace = Some("global".to_string());
+    let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+    let args = json!({ "project_root": root.to_string_lossy() });
+    refresh_session_file_after_memory_mutation(&faulty, NS, &args, retired).await;
+    stored_session(root)["golden_rules"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn names_id(line: &Value, id: &str) -> bool {
+    line.as_str()
+        .unwrap()
+        .split_once("] ")
+        .is_some_and(|(_, rest)| {
+            rest.strip_prefix(id)
+                .is_some_and(|after| after.starts_with(": ALWAYS"))
+        })
+}
+
+/// A replaced rule's line becomes its successor's, in the same place, when
+/// the successor was read; the other lines stay whole.
+#[test]
+fn a_failed_read_swaps_a_replaced_rule_for_its_successor() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "old wording", json!({ "pinned": true })).await;
+        put_rule(&store, NS, "p-2", "kept rule", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
+        let before = stored_session(root)["golden_rules"]
+            .as_array()
+            .unwrap()
+            .clone();
+
+        put_rule(&store, NS, "p-1b", "new wording", json!({ "pinned": true })).await;
+        store.delete(NS, "p-1").await.unwrap();
+        let retired = Retired {
+            id: "p-1",
+            successor: Some("p-1b"),
+        };
+        let after = lines_after_failed_global_read(&store, root, Some(retired)).await;
+        let expected: Vec<Value> = before
+            .iter()
+            .map(|l| {
+                if names_id(l, "p-1") {
+                    json!("[rule] p-1b: ALWAYS: new wording")
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
+        assert_eq!(after, expected);
+    });
+}
+
+/// A replaced rule whose successor was not read keeps its old line: an old
+/// wording beats no rule at all.
+#[test]
+fn a_replaced_rule_keeps_its_line_when_its_successor_was_not_read() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "old wording", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
+        let before = stored_session(root)["golden_rules"].clone();
+
+        store.delete(NS, "p-1").await.unwrap();
+        let retired = Retired {
+            id: "p-1",
+            successor: Some("p-1b"),
+        };
+        let after = lines_after_failed_global_read(&store, root, Some(retired)).await;
+        assert_eq!(json!(after), before);
+    });
+}
+
+/// Archiving a pinned rule through the handler drops its line even while the
+/// global rule read fails: the tombstoned row is still read, and it names the
+/// stored id besides.
+#[test]
+fn archiving_a_rule_drops_its_line_during_a_failed_read() {
+    with_store(|store, root| async move {
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "retired rule", json!({ "pinned": true })).await;
+        put_rule(&store, NS, "p-2", "kept rule", json!({ "pinned": true })).await;
+        let args = json!({ "project_root": root.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args, None).await;
+        let before = stored_session(root)["golden_rules"]
+            .as_array()
+            .unwrap()
+            .clone();
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let outcome = crate::handlers::archive_memory::archive_memory(
+            json!({ "id": "p-1", "namespace": NS, "project_root": root.to_string_lossy() }),
+            faulty,
+            Arc::new(crate::events::ThalamicBus::new(64)),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                crate::handlers::archive_memory::ArchiveOutcome::Archived { .. }
+            ),
+            "{outcome:?}"
+        );
+        let mut left = before.clone();
+        left.retain(|l| !names_id(l, "p-1"));
+        assert_eq!(stored_session(root)["golden_rules"], json!(left));
     });
 }

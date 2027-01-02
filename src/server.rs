@@ -14181,7 +14181,10 @@ async fn handle_supersede_memory_result(
         &store,
         namespace,
         &arguments,
-        Some(id),
+        Some(crate::task::Retired {
+            id,
+            successor: Some(new_id.as_str()),
+        }),
     )
     .await;
     // Emit site 2. After both writes, not after the first: a pulse published

@@ -3194,7 +3194,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        RuleLines::Without(HashSet::new()),
+        RuleLines::keep_all(),
         active_task,
         &scan,
         stale_observed_at,
@@ -3206,11 +3206,32 @@ fn persist_session_file_dropping_stale(
 /// no answer from the daemon and for one from before the plugins asked it.
 enum RuleLines {
     /// Not all rules could be read: the lines stay as the file has them, but
-    /// not those of these ids, rows that were read and are no longer a Golden
-    /// Rule everyone may read.
-    Without(HashSet<String>),
+    /// not those of `ids`, rows that were read and are no longer a Golden Rule
+    /// everyone may read, nor a retired one's; a replaced rule's line becomes
+    /// its successor's (`swap`).
+    Without {
+        ids: HashSet<String>,
+        swap: Option<(String, Value)>,
+    },
     /// The project's current rules.
     Current(Vec<Value>),
+}
+
+impl RuleLines {
+    /// The saved lines, all of them.
+    fn keep_all() -> Self {
+        RuleLines::Without {
+            ids: HashSet::new(),
+            swap: None,
+        }
+    }
+}
+
+/// A memory a write deleted or archived (`successor` none), or replaced.
+#[derive(Clone, Copy)]
+pub(crate) struct Retired<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) successor: Option<&'a str>,
 }
 
 /// Most left-out rules the notice after the saved rule lines names.
@@ -3221,13 +3242,15 @@ const SAVED_RULES_NOTICE_MAX_IDS: usize = 20;
 /// counting the rules left out and naming the first of them. The file is
 /// shared, so a restricted rule is never among them.
 ///
-/// `retired` is a memory the write that asked for this refresh archived or
-/// replaced: it is no rule any more, so its line goes even when a read fails
-/// and its row is not among the rows read.
+/// `retired` is a memory the write that asked for this refresh deleted,
+/// archived or replaced: it is no rule any more, so its line goes even when a
+/// read fails and its row, once deleted, is not there to be read. A replaced
+/// one's line becomes its successor's when the successor was read; else it
+/// stays.
 async fn saved_rule_lines(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    retired: Option<&str>,
+    retired: Option<Retired<'_>>,
 ) -> RuleLines {
     let (global_rows, proj_rows, failure) =
         read_golden_rule_rows_noting_failure(store, namespace, None).await;
@@ -3241,8 +3264,32 @@ async fn saved_rule_lines(
         for rule in &public {
             not_public.remove(&rule.id);
         }
-        not_public.extend(retired.map(str::to_owned));
-        return RuleLines::Without(not_public);
+        let line_of = |r: &SearchResult| {
+            let kind = row_type(&r.payload.memory_type, "rule");
+            json!(format!("[{kind}] {}: {}", r.id, golden_row_text(r)))
+        };
+        let mut swap = None;
+        match retired {
+            Some(Retired {
+                id,
+                successor: Some(next),
+            }) => {
+                if let Some(rule) = public.iter().find(|r| r.id == next) {
+                    swap = Some((id.to_string(), line_of(rule)));
+                }
+            }
+            Some(Retired {
+                id,
+                successor: None,
+            }) => {
+                not_public.insert(id.to_string());
+            }
+            None => {}
+        }
+        return RuleLines::Without {
+            ids: not_public,
+            swap,
+        };
     }
     let rules = golden_rules_deduped(public);
     let whole: Vec<Value> = rules
@@ -3753,12 +3800,25 @@ fn persist_session_file_classified(
             // An older daemon's list of which rule each line was.
             active.remove("golden_rule_sources");
         }
-        RuleLines::Without(ids) => {
+        RuleLines::Without { ids, swap } => {
             if let Some(Value::Array(lines)) = active.get_mut("golden_rules") {
                 let before = lines.len();
-                // An id may hold ": " itself, so a line is matched against each
-                // id rather than parsed. One id that begins another may drop a
-                // line too many, never one too few.
+                // Ids hold no space, so "<id>: " names the line's own id.
+                let names = |line: &str, id: &str| {
+                    line.split_once("] ").is_some_and(|(_, rest)| {
+                        rest.strip_prefix(id)
+                            .is_some_and(|after| after.starts_with(": "))
+                    })
+                };
+                let mut swapped = false;
+                if let Some((old, new)) = &swap {
+                    for line in lines.iter_mut() {
+                        if line.as_str().is_some_and(|l| names(l, old)) {
+                            *line = new.clone();
+                            swapped = true;
+                        }
+                    }
+                }
                 lines.retain(|line| {
                     let Some(line) = line.as_str() else {
                         return true;
@@ -3769,15 +3829,9 @@ fn persist_session_file_classified(
                     {
                         return !ids.iter().any(|id| named.1.contains(id.as_str()));
                     }
-                    let Some((_, rest)) = line.split_once("] ") else {
-                        return true;
-                    };
-                    !ids.iter().any(|id| {
-                        rest.strip_prefix(id.as_str())
-                            .is_some_and(|after| after.starts_with(": "))
-                    })
+                    !ids.iter().any(|id| names(line, id))
                 });
-                if lines.len() < before {
+                if swapped || lines.len() < before {
                     // It numbers the lines, so it no longer fits them.
                     active.remove("golden_rule_sources");
                 }
@@ -5810,7 +5864,7 @@ async fn refresh_session_file_with_proof(
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
-    retired: Option<&str>,
+    retired: Option<Retired<'_>>,
 ) {
     // Read the registry root before taking the file lock: a slow store should
     // not extend the lock's hold, and the root is needed for the cross-checkout
@@ -6164,7 +6218,7 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     arguments: &Value,
-    retired: Option<&str>,
+    retired: Option<Retired<'_>>,
 ) {
     refresh_session_files_of(store, namespace, arguments, retired).await;
     if namespace == "global" {
@@ -6183,7 +6237,7 @@ async fn refresh_session_files_of(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     arguments: &Value,
-    retired: Option<&str>,
+    retired: Option<Retired<'_>>,
 ) {
     // The call may come from a subfolder, or from a folder that is gone: the
     // file is the one at the project's top, and no folder is made for it.
@@ -37585,7 +37639,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::Without(Default::default()),
+            RuleLines::keep_all(),
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -37745,7 +37799,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::Without(Default::default()),
+            RuleLines::keep_all(),
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
