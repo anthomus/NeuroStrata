@@ -142,7 +142,7 @@ neurostrata-mcp move <source_namespace> <id> <target_namespace>
 
 ### `delete`
 
-Permanently deletes a single memory node by ID. Deliberately restricted to the CLI so an autonomous agent cannot invoke it via MCP.
+Permanently deletes a single memory node by ID. Deliberately restricted to the CLI so an autonomous agent cannot invoke it via MCP. It then refreshes the project's session file (`.NeuroStrata/active_session.json`), so a deleted Golden Rule leaves its saved rule lines even when a rule read fails.
 
 ```bash
 neurostrata-mcp delete <namespace> <id>
