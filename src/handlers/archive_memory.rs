@@ -231,7 +231,16 @@ pub async fn archive_memory(
         }
     }
 
-    crate::task::refresh_session_file_after_memory_mutation(&store, &namespace, &arguments).await;
+    crate::task::refresh_session_file_after_memory_mutation(
+        &store,
+        &namespace,
+        &arguments,
+        Some(crate::task::Retired {
+            id: effective_id.as_str(),
+            successor: None,
+        }),
+    )
+    .await;
     // Class M (Wave 3): the tombstone's sync record goes through
     // `emit_checked` -- a failed durable append is a Failed outcome, not a
     // silent success the mesh never hears about. The pulse names the

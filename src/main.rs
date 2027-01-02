@@ -16517,6 +16517,17 @@ async fn run() -> anyhow::Result<()> {
                     }
                     Commands::Delete { namespace, id } => {
                         vector_store.delete(&namespace, &id).await?;
+                        let retired = crate::task::Retired {
+                            id: &id,
+                            successor: None,
+                        };
+                        crate::task::refresh_session_file_after_memory_mutation(
+                            &vector_store,
+                            &namespace,
+                            &serde_json::json!({}),
+                            Some(retired),
+                        )
+                        .await;
                         println!("Memory deleted successfully.");
                     }
                     Commands::Archive { namespace, id } => {

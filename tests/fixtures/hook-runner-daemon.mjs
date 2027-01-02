@@ -14,7 +14,10 @@ const MCP_PATH = '/mcp'
 
 const toolText = (name) => {
   if (name === 'neurostrata_guard_validate')
-    return { verdict: { bucket: 'Pass' }, rule_ids_triggered: [] }
+    return {
+      verdict: { bucket: 'SandboxPassHighFidelity' },
+      rule_ids_triggered: []
+    }
   if (name === 'neurostrata_task_list') return { tasks: [] }
   if (name === 'neurostrata_context_plan')
     return { schema_version: 'v1', items: [], files: [] }
