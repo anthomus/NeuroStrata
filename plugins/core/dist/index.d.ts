@@ -1496,6 +1496,26 @@ export declare function extractToolName(event: any): string;
  * without the map keeps the top-level task.
  */
 export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
+/**
+ * The memories of the file a finished tool call touched, as one block, for a
+ * host whose hook after the call reaches the model: OpenCode's execute.after,
+ * and the per-event runners of hosts whose hook before the call shows the
+ * model nothing. One read or edit path per call (`filePath`, else the tool
+ * input's `path`, `filePath` or `file_path`). The memories count as delivered
+ * only once the reply that carries the block is written: at once in a
+ * long-lived host, after the write in a runner that defers confirmations,
+ * and given back when a Golden Rule takes the block's room.
+ */
+export declare function fileTouchRecallAfter(input: {
+    toolName: string;
+    toolInput?: unknown;
+    filePath?: string;
+    cwd: string;
+    sessionId?: string;
+    agentId?: string;
+    hookEvent?: Record<string, unknown>;
+    scope?: WorkingSetScope | null;
+}): Promise<string>;
 export declare function initialize(ctx: any): Promise<void>;
 export declare function handleHookEvent(event: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare const handleClaudeHookEvent: typeof handleHookEvent;

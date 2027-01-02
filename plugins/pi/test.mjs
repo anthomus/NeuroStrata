@@ -126,6 +126,97 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
     }
   })
 
+  test("a read file's memories come as a part of their own after a plain-text result", async () => {
+    const fact = 'The linked file needs the word pifact.'
+    const daemon = await startMockDaemon((rpc) => {
+      const args = rpc?.params?.arguments ?? {}
+      if (args.trigger === 'file_touch' && args.files?.length > 0)
+        return textRpc({
+          files: args.files.map((path) => ({
+            path,
+            memories: [
+              {
+                id: 'mem-pi-fact',
+                delivery_key: 'mem-pi-fact@1',
+                memory_type: 'fact',
+                content: fact
+              }
+            ]
+          }))
+        })
+      return textRpc({})
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-pi-'))
+    try {
+      const pi = makeFakePi()
+      neurostrataPiExtension(pi, {
+        namespace: 'TestNS',
+        endpoint: daemon.endpoint
+      })
+      const run = (name, event) =>
+        pi.handlers.get(name)(event, { cwd: dir, sessionId: 'pi-ses-file' })
+      const lookups = () =>
+        daemon.calls.filter(
+          (rpc) =>
+            rpc.params?.arguments?.trigger === 'file_touch' &&
+            rpc.params.arguments.files?.length > 0
+        )
+      const input = { path: 'src/linked.rs' }
+      // tool_call shows the model nothing, so it looks nothing up.
+      assert.equal(
+        await run('tool_call', { toolName: 'read', input }),
+        undefined
+      )
+      assert.equal(lookups().length, 0)
+      // An error, or a result that is not only text, stays as it was.
+      const text = { type: 'text', text: 'fn linked() {}' }
+      assert.equal(
+        await run('tool_result', {
+          toolName: 'read',
+          input,
+          content: [text],
+          isError: true
+        }),
+        undefined
+      )
+      assert.equal(
+        await run('tool_result', {
+          toolName: 'read',
+          input,
+          content: [text, { type: 'image', data: 'x', mimeType: 'image/png' }]
+        }),
+        undefined
+      )
+      assert.equal(lookups().length, 0)
+      const reply = await run('tool_result', {
+        toolName: 'read',
+        input,
+        content: [text]
+      })
+      assert.equal(reply.content.length, 2)
+      assert.deepEqual(reply.content[0], text)
+      assert.equal(reply.content[1].type, 'text')
+      assert.match(reply.content[1].text, /^\[NeuroStrata File Context/)
+      assert.ok(reply.content[1].text.includes(fact))
+      // Settled at once: the reply is Pi's as soon as the handler returns.
+      const request = lookups()[0].params.arguments.request_id
+      assert.ok(
+        daemon.calls.some((rpc) =>
+          (rpc.params?.arguments?.settled ?? []).includes(request)
+        )
+      )
+      // The same file again in this context brings nothing more.
+      assert.equal(
+        await run('tool_result', { toolName: 'read', input, content: [text] }),
+        undefined
+      )
+      assert.equal(lookups().length, 1)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('tool_call mutates event.input in place to stamp session_id and worktree on neurostrata_task_claim', async () => {
     const daemon = await startMockDaemon(() => textRpc({}))
     const dir = mkdtempSync(join(tmpdir(), 'ns-pi-'))

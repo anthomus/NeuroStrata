@@ -7,6 +7,7 @@ import {
   createHarnessPlugin,
   currentSessionEpoch,
   deferHookReplyConfirmation,
+  fileTouchRecallAfter,
   handleHookEvent,
   hookReplyWritten,
   initialize,
@@ -269,7 +270,10 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
         tool_input: toolInput,
         session_id: sessionId,
         agent_id: agentId,
-        cwd: projectRoot
+        cwd: projectRoot,
+        // Hermes shows the model nothing from this hook: the file's memories
+        // come with the tool's result (transform_tool_result) instead.
+        recall_dropped: true
       })
       const hookOut = hermesAsRecord(reply.hookSpecificOutput)
       const context = hermesAsString(hookOut.additionalContext)
@@ -356,11 +360,42 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
   // after_tool: update working set and deliver newly surfaced rules/nudges.
   if (input.op === 'after_tool') {
     const scope = hermesWorkingSetScope(projectRoot, sessionId)
-    if (
-      scope &&
-      (input.hook === 'post_tool_call' ||
-        input.hook === 'transform_tool_result')
-    ) {
+    // After post_tool_call, which has updated the working set: the result
+    // goes back with the file's memories added after it, under their own
+    // heading. A result that is not text, or is an error, stays as it was.
+    if (scope && input.hook === 'transform_tool_result') {
+      const tr = hermesTextResult(payload.tool_response)
+      const event = hermesAsRecord(payload.event)
+      // Hermes names a result `ok` or `error` (its status for observer hooks).
+      const failed =
+        payload.is_error === true ||
+        event.status === 'error' ||
+        Boolean(event.error_type)
+      const recall =
+        tr.outputIsText && !failed
+          ? await fileTouchRecallAfter({
+              toolName: hermesToolNameOf(payload),
+              toolInput: hermesAsRecord(
+                payload.tool_input ?? payload.toolInput ?? payload.input
+              ),
+              cwd: projectRoot,
+              sessionId,
+              agentId,
+              scope
+            })
+          : ''
+      return {
+        ok: true,
+        result: {
+          decision: 'allow',
+          ...(recall
+            ? { resultText: `${payload.tool_response as string}\n\n${recall}` }
+            : {}),
+          details: { hook: input.hook }
+        }
+      }
+    }
+    if (scope && input.hook === 'post_tool_call') {
       const rawToolName = hermesToolNameOf(payload)
       const toolInput = hermesAsRecord(
         payload.tool_input ?? payload.toolInput ?? payload.input

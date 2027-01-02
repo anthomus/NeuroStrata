@@ -211,9 +211,10 @@ function frameOf(scope, cycle, event, sessionStart) {
 }
 
 async function textWithRules(name, event, startedAt, more) {
+  const text = more.text ?? ''
   return (
-    (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
-    [await more.frame?.(), more.note].filter(Boolean).join('\n\n')
+    (await mod.withHookRules?.(HARNESS, name, event, text, startedAt, more)) ??
+    [text, await more.frame?.(), more.note].filter(Boolean).join('\n\n')
   )
 }
 
@@ -414,8 +415,9 @@ async function main() {
   if (lower === 'posttooluse') {
     let cycle = null
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
+    const { toolName, toolInput } = normalizeKiroTool(event)
+    const failed = event.is_error === true || Boolean(event.error)
     if (scope) {
-      const { toolName, toolInput } = normalizeKiroTool(event)
       const rawOutput =
         typeof event.tool_response === 'string'
           ? event.tool_response.slice(0, 16384)
@@ -431,7 +433,7 @@ async function main() {
         toolInput,
         rawText: rawOutput,
         outputIsText: rawOutput !== null,
-        isError: event.is_error === true || Boolean(event.error),
+        isError: failed,
         advanceTurn: false,
         // `frameOf` records the frame, if there is room for it.
         subagent: true
@@ -444,7 +446,21 @@ async function main() {
           additionalContext: text
         }
       })}\n`
+    // The file's memories: PreToolUse marked its lookup dropped, since Kiro
+    // shows the model nothing from an allow reply. First, so a Golden Rule
+    // that needs the room can take it.
+    const recall = failed
+      ? ''
+      : ((await mod.fileTouchRecallAfter?.({
+          toolName,
+          toolInput,
+          cwd: projectDir,
+          sessionId,
+          hookEvent: event,
+          scope
+        })) ?? '')
     const text = await textWithRules('PostToolUse', event, undefined, {
+      text: recall,
       frame: frameOf(scope, cycle, event, false),
       written
     })

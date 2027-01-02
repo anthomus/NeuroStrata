@@ -20,6 +20,9 @@ except ImportError:  # pragma: no cover - test/standalone import path
 _HOOK_SPECS = [
     ("pre_tool_call", "before_tool", "pre_tool_call", True),
     ("post_tool_call", "after_tool", "post_tool_call", False),
+    # Its string reply replaces the tool's result: the file's memories ride on
+    # it, since no tool hook's other text reaches the model.
+    ("transform_tool_result", "after_tool", "transform_tool_result", False),
     ("pre_llm_call", "before_tool", "pre_llm_call", False),
     ("post_llm_call", "after_tool", "post_llm_call", False),
     ("on_session_start", "session_start", "session_start", False),
@@ -265,11 +268,17 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
                 message = str(err.get("message") or result.get("message") or "bridge error")
                 msg = f"NeuroStrata bridge error ({code}): {message}"
+                if hook_name == "transform_tool_result":
+                    return None
                 if is_guard and strict_mode:
                     return _block(msg)
                 return _allow(_warn(msg))
 
             bridge_result = result.get("result") or {}
+            if hook_name == "transform_tool_result":
+                # Only a string replaces the result; None keeps it.
+                text = bridge_result.get("resultText")
+                return text if isinstance(text, str) and text else None
             decision = bridge_result.get("decision")
             if decision == "block":
                 reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")

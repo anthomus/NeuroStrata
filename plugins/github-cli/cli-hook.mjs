@@ -321,8 +321,21 @@ async function postToolUseReply(projectDir, event) {
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)
   })
-  if (text) {
-    output.additionalContext = text
+  // The file's memories: this hook's text reaches the model, preToolUse's
+  // does not. First, so a Golden Rule that needs the room can take it.
+  const recall = successful
+    ? await mod.fileTouchRecallAfter?.({
+        toolName: asString(event.toolName ?? event.tool_name) ?? '',
+        toolInput: normalizedToolInput(event),
+        cwd: projectDir,
+        sessionId: scope.sessionId,
+        hookEvent: event,
+        scope
+      })
+    : ''
+  const shown = [recall, text].filter(Boolean).join('\n\n')
+  if (shown) {
+    output.additionalContext = shown
   }
   return output
 }

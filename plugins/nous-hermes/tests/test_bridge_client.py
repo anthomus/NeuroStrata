@@ -210,6 +210,7 @@ class TestShimHookRegistration(unittest.TestCase):
         expected = {
             "pre_tool_call",
             "post_tool_call",
+            "transform_tool_result",
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
@@ -246,6 +247,7 @@ class TestShimHookRegistration(unittest.TestCase):
         self.assertEqual(set(registered.keys()), {
             "pre_tool_call",
             "post_tool_call",
+            "transform_tool_result",
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
@@ -539,6 +541,42 @@ class TestShimBridgeErrorBehavior(unittest.TestCase):
                 result = hook(payload={})
                 self.assertEqual(result.get("action"), "allow")
 
+
+
+class TestShimTransformToolResult(unittest.TestCase):
+    """transform_tool_result answers with a string, or None to keep the result."""
+
+    def setUp(self):
+        self.fake_ctx = MagicMock()
+        self.registered_hooks = {}
+
+        def register_hook(name, callback):
+            self.registered_hooks[name] = callback
+
+        self.fake_ctx.register_hook = register_hook
+
+    def _hook(self, bridge_reply):
+        with patch.object(nous_hermes_shim, "call_bridge", return_value=bridge_reply) as call:
+            nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
+            hook = self.registered_hooks["transform_tool_result"]
+            out = hook(tool_name="read_file", args={"path": "a.rs"}, result="r", status="ok")
+            sent = call.call_args[0][0]
+        return out, sent
+
+    def test_returns_the_bridges_result_text(self):
+        out, sent = self._hook(
+            {"ok": True, "result": {"decision": "allow", "resultText": "r\n\n[NeuroStrata File Context x]"}}
+        )
+        self.assertEqual(out, "r\n\n[NeuroStrata File Context x]")
+        self.assertEqual(sent["op"], "after_tool")
+        self.assertEqual(sent["hook"], "transform_tool_result")
+        self.assertEqual(sent["payload"]["tool_response"], "r")
+
+    def test_keeps_the_result_without_text_or_on_a_bridge_error(self):
+        self.assertIsNone(self._hook({"ok": True, "result": {"decision": "allow"}})[0])
+        self.assertIsNone(
+            self._hook({"ok": False, "error": {"code": "BRIDGE_TIMEOUT", "message": "x"}})[0]
+        )
 
 
 class TestShimModifyAction(unittest.TestCase):

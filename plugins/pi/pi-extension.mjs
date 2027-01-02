@@ -196,7 +196,10 @@ export default function neurostrataPiExtension(pi, options = {}) {
       tool_name: toolName,
       tool_input: { ...toolInput },
       session_id: sessionId,
-      cwd: projectDir
+      cwd: projectDir,
+      // Pi shows the model nothing from this hook: the file's memories come
+      // with the tool's result instead.
+      recall_dropped: true
     })
     const hook = reply?.hookSpecificOutput ?? {}
     if (hook.permissionDecision === 'deny') {
@@ -251,8 +254,31 @@ export default function neurostrataPiExtension(pi, options = {}) {
       advanceTurn: false,
       subagent: isSubagentEvent(asRecord(event))
     })
-    // What changed comes with the next prompt's message.
-    return undefined
+    // The file's memories, as a part of their own after the result. Only a
+    // plain-text result that is not an error gets one.
+    const content = event?.content
+    const plainText =
+      Array.isArray(content) &&
+      content.length > 0 &&
+      content.every((part) => part?.type === 'text')
+    if (!plainText || event?.isError === true) return undefined
+    const recall = await mod.fileTouchRecallAfter?.({
+      toolName,
+      toolInput: asRecord(event?.input ?? event?.args),
+      cwd: projectDir,
+      sessionId,
+      hookEvent: asRecord(event),
+      scope
+    })
+    // What else changed comes with the next prompt's message.
+    if (!recall) return undefined
+    // The result's own structured form still matches it: only a part is added.
+    return {
+      content: [...content, { type: 'text', text: recall }],
+      ...(event.structuredContent !== undefined
+        ? { structuredContent: event.structuredContent }
+        : {})
+    }
   })
 
   pi.on('agent_end', async (event, ctx) => {

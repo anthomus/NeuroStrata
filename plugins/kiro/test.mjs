@@ -3,6 +3,10 @@ import {
   trackedRules
 } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
+import {
+  fileFactAnswer,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -724,3 +728,46 @@ test('with a full frame, six notes and text that JSON escapes, Kiro gets the rul
     const files = (reply) => reply.split('[Root] file:').length - 1
     assert.ok(files(later) > files(compacted), later)
   }))
+
+test("postToolUse brings the read file's memories under the agent's own id, settled once the reply is out", async () => {
+  const fact = 'The linked file needs the word kirofact.'
+  const touch = (extra) =>
+    runHookAgainstRecordingDaemon({
+      runner: fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+      event: (root) => ({
+        session_id: 'kiro-file-1',
+        agent_id: 'kiro-sub-1',
+        cwd: root,
+        tool_name: 'fs_read',
+        tool_input: { path: 'src/linked.rs' },
+        tool_response: 'fn linked() {}',
+        ...extra
+      }),
+      env: { NEUROSTRATA_HOOK_EVENT: 'postToolUse' },
+      answer: fileFactAnswer(fact)
+    })
+  const lookedUp = (calls) =>
+    calls.filter(
+      (c) => c.args?.trigger === 'file_touch' && c.args.files?.length > 0
+    )
+  const run = await touch({})
+  assert.equal(run.status, 0, run.stderr)
+  const context = JSON.parse(run.stdout).hookSpecificOutput.additionalContext
+  assert.ok(context.startsWith('[NeuroStrata File Context'), context)
+  assert.ok(context.includes(fact), context)
+  const lookups = lookedUp(run.calls)
+  assert.equal(lookups.length, 1, JSON.stringify(run.calls))
+  assert.equal(lookups[0].args.agent_id, 'kiro-sub-1')
+  assert.equal(lookups[0].args.pending, true)
+  const request = lookups[0].args.request_id
+  assert.equal(
+    run.calls.filter((c) => (c.args?.settled ?? []).includes(request)).length,
+    1,
+    JSON.stringify(run.calls)
+  )
+  // An error result shows the model nothing of the file, and looks nothing up.
+  const failed = await touch({ is_error: true })
+  assert.equal(failed.status, 0, failed.stderr)
+  assert.ok(!failed.stdout.includes(fact), failed.stdout)
+  assert.equal(lookedUp(failed.calls).length, 0)
+})

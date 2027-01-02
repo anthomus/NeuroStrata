@@ -33,6 +33,9 @@ normalizes to `path` for core/guard classification.
   back-mapped without leaking synthetic `path` fields.
 - `PostToolUse`: emits structured JSON when non-empty:
   `{ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": ... } }`.
+  After a call that read or edited a file and did not fail, the file's
+  memories come first, under `[NeuroStrata File Context — <path>]`, ahead
+  of the working set. They count as delivered once the reply is written.
 - `SessionStart` / `agentSpawn`: emits Golden Rules / working-set context
   text on stdout. In a project without saved rules it waits up to 5 seconds
   for a daemon that is still starting.
