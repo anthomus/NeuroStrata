@@ -371,6 +371,24 @@ fn cut(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// A last message for a handoff. One over the cap ends with "…", which counts
+/// toward it, after a whole word. When that would drop over half of the text
+/// (one long word, or a language without spaces), it is cut between characters.
+fn cut_message(s: &str) -> String {
+    if s.chars().count() <= HANDOFF_EXCERPT_MAX_CHARS {
+        return s.to_string();
+    }
+    let head = cut(s, HANDOFF_EXCERPT_MAX_CHARS - 1);
+    let end = if s[head.len()..].starts_with(char::is_whitespace) {
+        head.len()
+    } else {
+        head.rfind(char::is_whitespace)
+            .filter(|at| *at >= head.len() / 2)
+            .unwrap_or(head.len())
+    };
+    format!("{}…", head[..end].trim_end())
+}
+
 fn utc(now: i64) -> String {
     chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -884,7 +902,7 @@ fn quoted_excerpt(excerpt: &str) -> String {
             other => other,
         })
         .collect();
-    format!("\"{}\"", cut(neutral.trim(), HANDOFF_EXCERPT_MAX_CHARS))
+    format!("\"{}\"", cut_message(neutral.trim()))
 }
 
 /// The longest event id the daemon accepts; a longer one reads as absent.
@@ -1094,12 +1112,7 @@ fn last_message(task: &Value) -> Option<(String, String)> {
         .rev()
         .filter_map(|entry| entry.get("note").and_then(Value::as_str))
         .find_map(message_in)
-        .map(|(at, text)| {
-            (
-                at.to_string(),
-                cut(&crate::secrets::redact(text).0, HANDOFF_EXCERPT_MAX_CHARS),
-            )
-        })
+        .map(|(at, text)| (at.to_string(), cut_message(&crate::secrets::redact(text).0)))
 }
 
 /// Whether `note`, about an event at `now`, takes the place of the task's
